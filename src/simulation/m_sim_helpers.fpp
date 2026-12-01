@@ -18,30 +18,26 @@ module m_sim_helpers
     implicit none
 
     private; public :: s_compute_cell_state, s_compute_cell_diffusivity, s_compute_stability_from_dt, s_compute_dt_from_cfl, &
-        & dt_limiter, dt_limiter_names
+        & s_amr_scale_stability, dt_limiter, dt_limiter_names
 
     !> Criterion currently limiting the adaptive time step (ICFL, VCFL, CCFL, TCFL, the collision cap, or the ramp limiter)
     character(len=4)                          :: dt_limiter = 'none'
-    character(len=4), dimension(5), parameter :: dt_limiter_names = (/'ICFL', 'VCFL', 'CCFL', 'TCFL', 'COLL'/)
-
-    !> Volume fraction below which a phase counts as absent for the capillary time-step limit
-    real(wp), parameter :: capillary_alpha_min = 1.e-3_wp
+    character(len=4), dimension(6), parameter :: dt_limiter_names = (/'ICFL', 'VCFL', 'CCFL', 'TCFL', 'COLL', 'WCOL'/)
 
 contains
 
     !> Brackbill's capillary density (rho_1 + rho_2)/2 from the phase densities of an interface cell. Zero where a phase is absent,
-    !! so single-phase cells, which carry no capillary force, impose no capillary limit; the local mixture density would instead let
-    !! the lighter phase's cells set a far smaller step
-    function f_capillary_rho(alpha, alpha_rho) result(rho_c)
+    !! so single-phase cells, which carry no capillary force, impose no capillary limit
+    subroutine s_compute_capillary_rho(alpha, alpha_rho, rho_c)
 
-        $:GPU_ROUTINE(parallelism='[seq]')
+        $:GPU_ROUTINE(function_name='s_compute_capillary_rho', parallelism='[seq]', cray_inline=True)
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
             real(wp), dimension(3), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
-        real(wp) :: rho_c
-        integer  :: i
+        real(wp), intent(out) :: rho_c
+        integer               :: i
 
         rho_c = 0._wp
         if (minval(alpha(1:num_fluids)) < capillary_alpha_min) return
@@ -51,7 +47,7 @@ contains
         end do
         rho_c = rho_c/real(num_fluids, wp)
 
-    end function f_capillary_rho
+    end subroutine s_compute_capillary_rho
 
     !> Computes the modified dtheta for Fourier filtering in azimuthal direction
     function f_compute_filtered_dtheta(k, l) result(fltr_dtheta)
@@ -78,11 +74,11 @@ contains
 
     !> Sum over directions of 1/spacing^2 at cell (j, k, l). An explicit diffusion with diffusivity D is RK-stable for D*dt*sum <=
     !! 2.51/4 (RK3; 2/4 for RK1 and RK2), so the diffusive CFL numbers are D*dt*sum
-    function f_inv_dx2_sum(j, k, l) result(s)
+    subroutine s_compute_inv_dx2_sum(j, k, l, s)
 
-        $:GPU_ROUTINE(parallelism='[seq]')
-        integer, intent(in) :: j, k, l
-        real(wp)            :: s
+        $:GPU_ROUTINE(function_name='s_compute_inv_dx2_sum', parallelism='[seq]', cray_inline=True)
+        integer, intent(in)   :: j, k, l
+        real(wp), intent(out) :: s
 
         s = 1._wp/dx(j)**2
         if (n > 0) s = s + 1._wp/dy(k)**2
@@ -94,19 +90,19 @@ contains
             end if
         end if
 
-    end function f_inv_dx2_sum
+    end subroutine s_compute_inv_dx2_sum
 
     !> Momentum diffusivity of the viscous stress: normal stresses diffuse with (4/3 mu + mu_b)/rho, the largest coefficient
-    function f_visc_diffusivity(Re_l, rho) result(nu)
+    subroutine s_compute_visc_diffusivity(Re_l, rho, nu)
 
-        $:GPU_ROUTINE(parallelism='[seq]')
+        $:GPU_ROUTINE(function_name='s_compute_visc_diffusivity', parallelism='[seq]', cray_inline=True)
         real(wp), dimension(2), intent(in) :: Re_l
         real(wp), intent(in)               :: rho
-        real(wp)                           :: nu
+        real(wp), intent(out)              :: nu
 
         nu = (4._wp/(3._wp*Re_l(1)) + 1._wp/Re_l(2))/rho
 
-    end function f_visc_diffusivity
+    end subroutine s_compute_visc_diffusivity
 
     !> Computes the mixture coefficients, velocity and pressure of one cell
     subroutine s_compute_cell_state(q_prim_vf, pres, rho, gamma, pi_inf, Re, alpha, alpha_rho, vel, vel_sum, qv, j, k, l)
@@ -125,21 +121,11 @@ contains
         real(wp), intent(out)                 :: qv
         integer, intent(in)                   :: j, k, l
         real(wp), dimension(2), intent(inout) :: Re
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3) :: Gs
-        #:else
-            real(wp), dimension(num_fluids) :: Gs
-        #:endif
-        real(wp) :: G_local
-        integer  :: i
+        integer                               :: i
 
         call s_compute_species_fraction(q_prim_vf, j, k, l, alpha_rho, alpha)
 
-        if (hypoelasticity) then
-            call s_convert_species_to_mixture_variables_kernel(rho, gamma, pi_inf, qv, alpha, alpha_rho, Re, G_local, Gs)
-        else
-            call s_convert_species_to_mixture_variables_kernel(rho, gamma, pi_inf, qv, alpha, alpha_rho, Re)
-        end if
+        call s_convert_species_to_mixture_variables_kernel(rho, gamma, pi_inf, qv, alpha, alpha_rho, Re)
 
         if (igr) then
             $:GPU_LOOP(parallelism='[seq]')
@@ -167,7 +153,6 @@ contains
 
     end subroutine s_compute_cell_state
 
-    !> Computes stability criterion for a specified dt
     !> Thermal diffusivity of cell (j, k, l) for the explicit diffusion step limit, zero without diffusion: k/(rho cv) of Fourier
     !! conduction, or for a diffusing reacting mixture its constant-volume lambda/(rho cv), raised to the largest species
     !! diffusivity with mixture-averaged transport. A viscous reacting mixture's Re(1) becomes the 1/mu its viscous flux uses
@@ -234,6 +219,7 @@ contains
 
     end subroutine s_compute_cell_diffusivity
 
+    !> Computes stability criterion for a specified dt
     subroutine s_compute_stability_from_dt(vel, c, rho, Re_l, alpha, alpha_rho, Dth, j, k, l, icfl, vcfl, Rc, ccfl, tcfl)
 
         $:GPU_ROUTINE(parallelism='[seq]')
@@ -250,7 +236,12 @@ contains
         #:endif
         integer, intent(in) :: j, k, l
         real(wp)            :: fltr_dtheta
-        real(wp)            :: rho_c
+        real(wp)            :: rho_c, nu, inv_dx2
+
+        call s_compute_inv_dx2_sum(j, k, l, inv_dx2)
+
+        ! Inactive criteria stay defined: the AMR scaling multiplies all of them
+        vcfl = 0._wp; Rc = huge(1._wp); ccfl = 0._wp
 
         ! Inviscid CFL calculation
         ! The multi-dimensional CFL terms are written out here rather than
@@ -274,27 +265,29 @@ contains
 
         ! Viscous calculations
         if (viscous) then
-            vcfl = dt*f_visc_diffusivity(Re_l, rho)*f_inv_dx2_sum(j, k, l)
+            call s_compute_visc_diffusivity(Re_l, rho, nu)
+            vcfl = dt*nu*inv_dx2
             if (p > 0) then
                 #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
                     if (grid_geometry == 3) then
                         fltr_dtheta = f_compute_filtered_dtheta(k, l)
-                        Rc = min(dx(j)*(abs(vel(1)) + c), dy(k)*(abs(vel(2)) + c), fltr_dtheta*(abs(vel(3)) + c))/maxval(1._wp/Re_l)
+                        Rc = min(dx(j)*(abs(vel(1)) + c), dy(k)*(abs(vel(2)) + c), &
+                                 & fltr_dtheta*(abs(vel(3)) + c))/max(1._wp/Re_l(1), 1._wp/Re_l(2))
                     else
-                        Rc = min(dx(j)*(abs(vel(1)) + c), dy(k)*(abs(vel(2)) + c), dz(l)*(abs(vel(3)) + c))/maxval(1._wp/Re_l)
+                        Rc = min(dx(j)*(abs(vel(1)) + c), dy(k)*(abs(vel(2)) + c), dz(l)*(abs(vel(3)) + c))/max(1._wp/Re_l(1), &
+                                 & 1._wp/Re_l(2))
                     end if
                 #:endif
             else if (n > 0) then
-                Rc = min(dx(j)*(abs(vel(1)) + c), dy(k)*(abs(vel(2)) + c))/maxval(1._wp/Re_l)
+                Rc = min(dx(j)*(abs(vel(1)) + c), dy(k)*(abs(vel(2)) + c))/max(1._wp/Re_l(1), 1._wp/Re_l(2))
             else
-                Rc = dx(j)*(abs(vel(1)) + c)/maxval(1._wp/Re_l)
+                Rc = dx(j)*(abs(vel(1)) + c)/max(1._wp/Re_l(1), 1._wp/Re_l(2))
             end if
         end if
 
         ! Capillary CFL calculation
         if (surface_tension) then
-            ccfl = 0._wp
-            rho_c = f_capillary_rho(alpha, alpha_rho)
+            call s_compute_capillary_rho(alpha, alpha_rho, rho_c)
             if (rho_c > 0._wp) then
                 if (p > 0) then
                     #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
@@ -314,9 +307,25 @@ contains
         end if
 
         ! Thermal diffusion CFL
-        tcfl = dt*Dth*f_inv_dx2_sum(j, k, l)
+        tcfl = dt*Dth*inv_dx2
 
     end subroutine s_compute_stability_from_dt
+
+    !> The stability numbers of the finest cell over a coarse cell, from the coarse cell's: rf is its spacing ratio (amr_cfl_rf) and
+    !! pw1, pw2, pw3 the powers of it for the inviscid, diffusive and capillary criteria (amr_cfl_pow).
+    subroutine s_amr_scale_stability(rf, pw1, pw2, pw3, icfl, vcfl, Rc, ccfl, tcfl)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in)    :: rf, pw1, pw2, pw3
+        real(wp), intent(inout) :: icfl, vcfl, Rc, ccfl, tcfl
+
+        icfl = icfl*rf**pw1
+        vcfl = vcfl*rf**pw2
+        ccfl = ccfl*rf**pw3
+        tcfl = tcfl*rf**pw2
+        Rc = Rc/rf
+
+    end subroutine s_amr_scale_stability
 
     !> Computes the candidate dts for a specified CFL number: max_dt(1) from the inviscid, max_dt(2) the viscous, max_dt(3) the
     !! capillary, and max_dt(4) the thermal diffusion criterion (huge where the criterion is inactive)
@@ -334,12 +343,14 @@ contains
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
         integer, intent(in) :: j, k, l
-        real(wp)            :: ccfl_dt, rho_c
+        real(wp)            :: ccfl_dt, rho_c, hmin, nu, inv_dx2
         real(wp)            :: fltr_dtheta
 
         max_dt(2) = huge(1._wp)
         max_dt(3) = huge(1._wp)
         max_dt(4) = huge(1._wp)
+
+        call s_compute_inv_dx2_sum(j, k, l, inv_dx2)
 
         ! Inviscid CFL calculation
         ! The multi-dimensional CFL terms are written out here rather than
@@ -362,12 +373,27 @@ contains
         end if
 
         ! Viscous calculations
-        if (viscous) max_dt(2) = cfl_target/(f_visc_diffusivity(Re_l, rho)*f_inv_dx2_sum(j, k, l))
+        if (chem_params%transport_dt) then
+            ! Re from s_compute_transport_dt_re already sums the num_dims directions, so it keeps the min-width form
+            hmin = dx(j)
+            if (n > 0) hmin = min(hmin, dy(k))
+            if (p > 0) then
+                if (grid_geometry == 3) then
+                    hmin = min(hmin, f_compute_filtered_dtheta(k, l))
+                else
+                    hmin = min(hmin, dz(l))
+                end if
+            end if
+            max_dt(2) = cfl_target*hmin**2/max(1/(rho*Re_l(1)), 1/(rho*Re_l(2)))
+        else if (viscous) then
+            call s_compute_visc_diffusivity(Re_l, rho, nu)
+            max_dt(2) = min(cfl_target, visc_dt_cap)/(nu*inv_dx2)
+        end if
 
         ! Capillary CFL calculations
         if (surface_tension) then
             ccfl_dt = huge(1._wp)
-            rho_c = f_capillary_rho(alpha, alpha_rho)
+            call s_compute_capillary_rho(alpha, alpha_rho, rho_c)
             if (rho_c > 0._wp) then
                 if (p > 0) then
                     #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
@@ -388,7 +414,7 @@ contains
         end if
 
         ! Thermal diffusion CFL: dt <= cfl/(D sum(1/dx^2))
-        if (Dth > 0._wp) max_dt(4) = cfl_target/(Dth*f_inv_dx2_sum(j, k, l))
+        if (Dth > 0._wp) max_dt(4) = cfl_target/(Dth*inv_dx2)
 
     end subroutine s_compute_dt_from_cfl
 

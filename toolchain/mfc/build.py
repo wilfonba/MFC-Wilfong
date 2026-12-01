@@ -3,6 +3,7 @@ import hashlib
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -19,6 +20,12 @@ from .printer import cons
 from .run import input
 from .state import ARG, CFG, gpuConfigOptions
 from .thermochem.fingerprint import generator_fingerprint, mechanism_fingerprint, surface_fingerprint
+
+
+def build_jobs() -> int:
+    """Parallel build jobs: -j if given, else min(core count, 16) so an unset -j does not compile serially."""
+    return ARG("jobs") or min(os.cpu_count() or 1, 16)
+
 
 # Regex to parse build progress
 # Ninja format: [42/156] Building Fortran object ...
@@ -307,6 +314,7 @@ class MFCTarget:
         m.update(CFG().make_slug().encode())
         m.update(case.get_fpp(self, False).encode())
         m.update(generator_fingerprint().encode())
+        m.update(compiler_fingerprint().encode())
 
         if case.params.get("chemistry", "F") == "T":
             m.update(mechanism_fingerprint(case.get_cantera_solution()).encode())
@@ -471,6 +479,7 @@ class MFCTarget:
             f"-DCMAKE_INSTALL_PREFIX={install_dirpath}",
             f"-DMFC_SINGLE_PRECISION={'ON' if (ARG('single') or ARG('mixed')) else 'OFF'}",
             f"-DMFC_MIXED_PRECISION={'ON' if ARG('mixed') else 'OFF'}",
+            # -flto-partitions of the amdflang offload link (cmake/MFCTargets.cmake) follows -j as given, not the default job count
             f"-DMFC_BUILD_JOBS={ARG('jobs')}",
         ]
 
@@ -531,7 +540,7 @@ class MFCTarget:
             "--target",
             self.name,
             "--parallel",
-            ARG("jobs"),
+            build_jobs(),
             "--config",
             "Debug" if ARG("debug") else "RelDebug" if ARG("reldebug") else "Release",
         ]
@@ -541,7 +550,7 @@ class MFCTarget:
         if verbosity >= 2:
             command.append("--verbose")
 
-        debug(f"Building {self.name} with {ARG('jobs')} parallel jobs")
+        cons.print(f"  [dim]Building {self.name} with -j {build_jobs()}[/dim]")
         debug(f"Build command: {' '.join(str(c) for c in command)}")
 
         if verbosity >= 2:
@@ -638,6 +647,16 @@ def __build_target(target: typing.Union[MFCTarget, str], case: input.MFCInputFil
     if target.isDependency and target.is_installed(case):
         return
 
+    if _interrupted_build(target, case):
+        cons.print(f"  [bold yellow]Reconfiguring[/bold yellow] [magenta]{target.name}[/magenta] from scratch: an earlier build stopped before installing it")
+        delete_directory(target.get_staging_dirpath(case))
+
+    # CI's retry clears only the slugs its own build touched (.github/scripts/retry-build.sh).
+    slug_log = os.environ.get("MFC_SLUG_LOG")
+    if slug_log:
+        with open(slug_log, "a") as f:
+            f.write(target.get_slug(case) + "\n")
+
     for dep in target.requires.compute():
         # If we have already built and installed this target,
         # do not do so again. This can be inferred by whether
@@ -667,6 +686,44 @@ def __build_target(target: typing.Union[MFCTarget, str], case: input.MFCInputFil
     target.install(case)
 
 
+def compiler_fingerprint() -> str:
+    """The compilers requested via FC/CC/CXX, resolved on PATH as CMake does.
+
+    CMake caches its compilers at configure time, so without this a slug built with
+    one FC would silently reuse the old compiler after FC changes. Unset variables
+    contribute nothing, leaving default-compiler slugs unchanged.
+    """
+    parts = []
+    for var in ("FC", "CC", "CXX"):
+        value = os.environ.get(var, "").split(maxsplit=1)
+        if value:
+            value[0] = os.path.realpath(shutil.which(value[0]) or value[0])
+            # nvfortran names the build host's CPU (-tp cascadelake); a binary built on one node type must be found on another
+            version = re.sub(r"\s+-tp\s+\S+", "", _compiler_version(value[0]))
+            parts.append(f"{var}={' '.join(value)}" + (f" ({version})" if version else ""))
+    return ";".join(parts)
+
+
+_COMPILER_VERSIONS: typing.Dict[tuple, str] = {}
+
+
+def _compiler_version(exe: str) -> str:
+    """First line of `exe --version`, or "" if it does not answer.
+
+    Wrappers (Cray ftn/cc/CC under another PrgEnv, OpenMPI mpifort with OMPI_FC) resolve to the same path while selecting a
+    different compiler, so the path alone cannot tell them apart. Probed once per environment: a slug is computed many times
+    per case.
+    """
+    key = (exe, tuple(sorted(os.environ.items())))
+    if key not in _COMPILER_VERSIONS:
+        try:
+            out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _COMPILER_VERSIONS[key] = next((line.strip() for line in out.splitlines() if line.strip()), "")
+    return _COMPILER_VERSIONS[key]
+
+
 _CMAKE_COMPILER_RE = re.compile(r"^CMAKE_(C|CXX|Fortran)_COMPILER:[A-Z]+=(.+)$")
 
 
@@ -688,6 +745,17 @@ def cmake_cache_compilers(staging_dirpath: str) -> typing.Dict[str, str]:
 def compiler_mismatches(ours: typing.Dict[str, str], theirs: typing.Dict[str, str]) -> typing.List[str]:
     # Compare resolved paths: module systems often reach one compiler through several symlinks.
     return [lang for lang in ("Fortran", "C", "CXX") if lang in ours and lang in theirs and os.path.realpath(ours[lang]) != os.path.realpath(theirs[lang])]
+
+
+def _interrupted_build(target: MFCTarget, case: input.MFCInputFile) -> bool:
+    """A dependency whose staging directory holds a configure but no install manifest.
+
+    A build stopped before install leaves CMakeCache.txt behind, and CMake keeps the cached
+    compilers whatever FC/CC/CXX now say (or the module default when they are unset), so
+    reconfiguring over it can reuse the old toolchain (#2501). Such a dependency is rebuilt
+    from scratch. Installed dependencies are _stale_dependencies' concern.
+    """
+    return target.isDependency and not target.is_installed(case) and os.path.isfile(os.path.join(target.get_staging_dirpath(case), "CMakeCache.txt"))
 
 
 def _all_dependencies(target: MFCTarget) -> typing.List[MFCTarget]:

@@ -40,7 +40,7 @@ module m_eos
     public :: s_compute_mixture_coefficients, s_compute_mixture_coefficients_dt, s_compute_speed_of_sound, &
         & s_compute_speed_of_sound_avg, s_initialize_eos_module, s_finalize_eos_module, f_pressure, f_bulk_modulus, &
         & f_relativistic_enthalpy, f_isentrope_exponent, f_isentrope_pressure, f_sg_thermal, f_mixture_temperature, &
-        & f_is_state_dependent, s_phase_coefficients, s_phase_pressure_on_isentrope, s_phase_temperature, &
+        & f_is_state_dependent, s_phase_coefficients, s_phase_pressure_on_isentrope, s_phase_temperature, s_phase_density, &
         & s_phase_density_on_isentrope, s_phase_internal_energy, s_phase_bulk_modulus
 
 contains
@@ -86,18 +86,12 @@ contains
             @:EOS_INIT_REFERENCE_STATE(i)
             if (f_is_state_dependent(i)) state_dependent = .true.
         end do
-        #:if MFC_CASE_OPTIMIZATION
-            ! Baked in at build time, so a case that changed its EOS family since the build would silently
-            ! run the wrong branch. The namelist still carries fluid_pp%eos, so check the two agree.
-            @:PROHIBIT(state_dependent .neqv. any_state_dependent_eos, &
-                       & "This case's equations of state do not match the ones  this case-optimized binary was built for. Rebuild.")
-        #:else
-            any_state_dependent_eos = state_dependent
-        #:endif
+        ! baked at build time: a case whose EOS family differs from the build would run the wrong branch
+        @:PROHIBIT(state_dependent .neqv. any_state_dependent_eos, &
+                   & "This case's equations of state do not match the ones this binary was built for. Rebuild with this case.")
+        nvhpc_omp_state_dependent_eos = state_dependent
+        $:GPU_UPDATE(device='[nvhpc_omp_state_dependent_eos]')
         $:GPU_UPDATE(device='[gammas, isentrope_n, pi_infs, isentrope_B, cvs, qvs, qvps, eoss, eos_coeffs]')
-        #:if not MFC_CASE_OPTIMIZATION
-            $:GPU_UPDATE(device='[any_state_dependent_eos]')
-        #:endif
 
     end subroutine s_initialize_eos_module
 
@@ -467,6 +461,19 @@ contains
         end if
 
     end subroutine s_phase_temperature
+
+    !> Density of phase i at (p, T), the inverse of s_phase_temperature (constant-coefficient EOS only).
+    subroutine s_phase_density(pres, T, i, rho)
+
+        $:GPU_ROUTINE(function_name='s_phase_density', parallelism='[seq]', cray_inline=True)
+
+        real(wp), intent(in)  :: pres, T
+        integer, intent(in)   :: i
+        real(wp), intent(out) :: rho
+
+        rho = (pres + isentrope_B(i))/((isentrope_n(i) - 1._wp)*cvs(i)*T)
+
+    end subroutine s_phase_density
 
     !> Density of phase i on the isentrope through (rho_from, p_from) at p_to, and c^2 there: Newton on the pressure integrator,
     !! whose slope is c^2. The relaxation's own Newton wraps this, so a few steps suffice.

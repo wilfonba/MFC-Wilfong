@@ -1,6 +1,8 @@
+import glob
 import itertools
 import math
 import os
+import re
 import shutil
 import struct
 import sys
@@ -14,7 +16,7 @@ import rich.table
 from rich.panel import Panel
 
 from .. import common, sched
-from ..build import HDF5, POST_PROCESS, PRE_PROCESS, SIMULATION, build
+from ..build import HDF5, POST_PROCESS, PRE_PROCESS, SIMULATION, _compiler_version, build
 from ..common import MFCException, console_safe, does_command_exist, format_list_to_string, get_program_output, log_tail
 from ..gpu_diagnostics import (
     GPU_FAULT_MARKER,
@@ -25,9 +27,10 @@ from ..gpu_diagnostics import (
 )
 from ..packer import packer
 from ..packer import tol as packtol
+from ..params.namelist_parser import get_fortran_constants
 from ..printer import cons
 from ..state import ARG
-from .case import TestCase
+from .case import TEST_TIMEOUT_SECONDS, TestCase
 from .cases import list_cases
 
 nFAIL = 0
@@ -44,9 +47,6 @@ test_start_time = None  # Track overall test duration
 MIN_CASES_BEFORE_ABORT = 20
 FAILURE_RATE_THRESHOLD = 0.3
 
-# Per-test timeout (1 hour)
-TEST_TIMEOUT_SECONDS = 3600
-
 # Global abort flag for thread-safe early termination
 # This flag is set when the failure rate exceeds the threshold, signaling
 # all worker threads to exit gracefully. This avoids raising exceptions
@@ -58,9 +58,9 @@ class TestTimeoutError(MFCException):
     pass
 
 
-# ib_state_*.dat record layout, written by s_write_serial_ib_state / s_write_parallel_ib_state in
-# src/simulation/m_data_output.fpp: NFIELDS_PER_IB reals per IB, with x/y/z_centroid at fields 17:19.
-_NFIELDS_PER_IB = 20
+# ib_state_*.dat record layout (s_pack_ib_state in src/common/m_helper.fpp): ib_state_nfields reals per IB,
+# with x/y/z_centroid at fields 17:19.
+_NFIELDS_PER_IB = get_fortran_constants().get("ib_state_nfields", 22)  # the constant is missing when src/ is unavailable
 _CENTROID_SLICE = slice(16, 19)
 
 
@@ -164,11 +164,65 @@ def _assert_particle_cloud_ib_state(case: TestCase):
         start = records_end
 
 
+_CONS_FILE = re.compile(r"D/cons\.(\d+)\.(\d+)\.(\d+)\.dat")
+_CLEANUP_REPORT = re.compile(r"Species cleanup at step (\d+)(?:, AMR level \d+)?: (\d+) cell cleanings, sum \|d rho\| =\s*(\S+)")
+
+
+_SURFACE_SOLVE_REPORT = re.compile(r"Immersed-boundary surface chemistry: .*")
+
+
+def _assert_surface_energy_solve(case: TestCase, stdout: str):
+    """A thermal_bc = 2 surface whose energy balance has a root must solve at every ghost point: the run-end report of
+    non-converged or ill-posed (zero-distance) surface solves, which fall back to an inert wall, fails the case."""
+    if not any(key.endswith("%thermal_bc") and int(val) == 2 for key, val in case.params.items()):
+        return
+    report = _SURFACE_SOLVE_REPORT.search(stdout)
+    if report:
+        raise MFCException(f"thermal_bc = 2 surface solve fell back to an inert wall: {report.group(0)}")
+
+
+def _assert_species_bounds(case: TestCase, pack, stdout: str, single: bool = False):
+    """With chemistry, saved mass fractions lie in [0, 1] and the fallback clean-up (m_species_bounds) stays at roundoff scale.
+
+    The clean-up restores the bounds before output, so the saved fields rarely show a limiter failure; its per-step report does.
+    IB reacting-surface cases clean up ~1e-10 of the density per step, so the limit is far above that and far below a real failure.
+    The limit is absolute (density units of the case, summed over cells and stages).
+    """
+    if case.params.get("chemistry", "F") != "T":
+        return
+
+    cleanup_limit = 1.0e-4 if single else 1.0e-8
+    for step, cells, mass in _CLEANUP_REPORT.findall(stdout):
+        # Fortran ES10.3 drops the E of a three-digit exponent: 1.000-100
+        moved = float(re.sub(r"(\d)([+-]\d{3})$", r"\1E\2", mass))
+        # A cell with no mass left is counted but not cleaned, so it adds no density
+        if not moved <= cleanup_limit or (int(cells) > 0 and moved == 0.0):
+            raise MFCException(f"species clean-up at step {step}: {cells} cells, {mass} of density moved; a mass fraction left [0, 1] beyond roundoff")
+
+    # Per (rank, step): conservative variables by index. Species are the last equations and cons.1 is the density.
+    snapshots = {}
+    for path, entry in pack.entries.items():
+        match = _CONS_FILE.fullmatch(path)
+        if match:
+            snapshots.setdefault(match.group(2, 3), {})[int(match.group(1))] = entry.doubles
+    if not snapshots:
+        raise MFCException("no D/cons.*.dat output to check the species mass fractions in")
+
+    n_species = case.to_input_file().get_cantera_solution().n_species
+    tol = 1.0e-5 if single else 1.0e-12
+    for (rank, step), eqns in snapshots.items():
+        top = max(eqns)
+        for index in range(top - n_species + 1, top + 1):
+            for rho, rho_y in zip(eqns[1], eqns[index]):
+                if rho_y < -tol * rho or rho_y > (1.0 + tol) * rho:
+                    raise MFCException(f"species mass fraction cons.{index} leaves [0, 1] (rank {rank}, step {step}): Y = {rho_y / rho:.3e}")
+
+
 def case_filter_labels(case, include_chemistry: bool = False) -> typing.Set[str]:
     """The set of labels --only matches a case against: its trace elements and its UUID.
 
-    With include_chemistry, also "Chemistry" for any case that turns chemistry
-    on, whatever its trace says. That label selects a build, not just a test: on
+    With include_chemistry, also "Chemistry" and the mechanism's file name (e.g.
+    "h2o2.yaml") for any case that turns chemistry on, whatever its trace says. That label selects a build, not just a test: on
     Frontier AMD's GPU lane the chemistry binaries are compiled by a separate
     SLURM job invoked with `-o Chemistry` (.github/workflows/common/build.sh),
     because amdflang needs ~1 h per device link and building base + chemistry
@@ -188,8 +242,11 @@ def case_filter_labels(case, include_chemistry: bool = False) -> typing.Set[str]
     check = set(case.trace.split(" -> "))
     check.add(case.get_uuid())
 
-    if include_chemistry and case.to_case().params.get("chemistry", "F") == "T":
-        check.add("Chemistry")
+    if include_chemistry:
+        params = case.to_case().params
+        if params.get("chemistry", "F") == "T":
+            # The mechanism selects the binary too, so CI can build each one in its own process.
+            check.update({"Chemistry", os.path.basename(params.get("cantera_file", ""))} - {""})
 
     return check
 
@@ -197,7 +254,7 @@ def case_filter_labels(case, include_chemistry: bool = False) -> typing.Set[str]
 def _filter_only(cases, skipped_cases):
     """Filter cases by --only terms using AND for labels, OR for UUIDs.
 
-    Labels (non-UUID terms): case must match ALL labels (AND logic).
+    Labels (non-UUID terms): case must match ALL labels (AND logic); a label written "!L" must not match.
     UUIDs (8-char hex terms): case must match ANY UUID (OR logic).
     Mixed: keep case if all labels match OR any UUID matches.
     """
@@ -213,7 +270,7 @@ def _filter_only(cases, skipped_cases):
     for case in cases[:]:
         check = case_filter_labels(case, include_chemistry)
 
-        label_ok = all(label in check for label in labels) if labels else True
+        label_ok = all((label[1:] not in check) if label.startswith("!") else (label in check) for label in labels) if labels else True
         uuid_ok = any(u in check for u in uuids) if uuids else True
 
         if labels and uuids:
@@ -228,6 +285,46 @@ def _filter_only(cases, skipped_cases):
             skipped_cases.append(case)
 
     return cases, skipped_cases
+
+
+# Cases with a known GPU-only result difference on NVHPC < 25.11 (CPU builds and 25.11+ pass): the pinned Phoenix compiler
+# is 25.5. The cause is not identified, so the skip is reported per case and tolerances stay untouched. See
+# https://github.com/MFlowCode/MFC/issues/2181
+# 009447E8 (uniform-box H2/air ignition) shows it without any flow: species differ by up to 1e-3 from the CPU result; it needs -O1 or higher.
+# 8994884D (1D CJ detonation front formation) differs by 2e-2 relative and 1E0EF4E5 (2D flame-vortex pair) by 1e-3 in a minor species on 25.5; both agree to 2e-6 on 25.11.
+NVHPC_GPU_KNOWN_DIFFERENCE_UUIDS = {"124D7972", "009447E8", "8994884D", "1E0EF4E5"}
+NVHPC_GPU_FIXED_VERSION = (25, 11)
+
+
+def nvhpc_gpu_known_difference(uuid: str, gpu: str, fc_version: str) -> bool:
+    """True if `uuid` is a known difference for a GPU build with `fc_version` (first line of `FC --version`).
+
+    An unparsable or non-nvfortran version never matches, so the case runs.
+    """
+    match = re.match(r"nvfortran\s+(\d+)\.(\d+)", fc_version)
+    return uuid in NVHPC_GPU_KNOWN_DIFFERENCE_UUIDS and gpu != "no" and bool(match) and (int(match[1]), int(match[2])) < NVHPC_GPU_FIXED_VERSION
+
+
+def gpu_fc_version(fc_version: str, probe=lambda: _compiler_version("nvfortran")) -> str:
+    """`fc_version` unless it names no known compiler (a wrapper such as mpifort or ftn that hides it): then `nvfortran --version`."""
+    return fc_version if re.search(r"\b(nvfortran|gnu|cray|ifx|ifort|flang|clang)", fc_version, re.I) else probe()
+
+
+def cap_evenly(cases: list, cap: int, runs=lambda case: True, keep=lambda case: False) -> typing.Tuple[list, list]:
+    """Keep at most `cap` of the cases that will run, spread evenly over the list; return (kept, dropped).
+
+    The list is ordered by feature, so an even spread samples every area where the
+    first `cap` cases would sample one. Cases for which `runs` is false are left in
+    place and do not count: something later skips them anyway. Cases for which
+    `keep` is true are always kept, and the spread fills what is left of the cap.
+    """
+    pool = [c for c in cases if runs(c)]
+    if cap <= 0 or len(pool) <= cap:
+        return cases, []
+    rest = [c for c in pool if not keep(c)]
+    room = max(cap - (len(pool) - len(rest)), 0)
+    kept = {id(c) for c in pool if keep(c)} | {id(rest[i * len(rest) // room]) for i in range(min(room, len(rest)))}
+    return [c for c in cases if id(c) in kept or not runs(c)], [c for c in pool if id(c) not in kept]
 
 
 def __filter(cases_) -> typing.Tuple[typing.List[TestCase], typing.List[TestCase]]:
@@ -281,25 +378,69 @@ def __filter(cases_) -> typing.Tuple[typing.List[TestCase], typing.List[TestCase
                 skipped_cases.append(c)
 
     for case in cases[:]:
-        if case.ppn > 1 and not ARG("mpi"):
+        # The Lagrangian restart file is written with MPI-IO
+        lag_restart = case.restart_check and case.mods.get("particles_lagrange", "F") == "T"
+        if (case.ppn > 1 or lag_restart) and not ARG("mpi"):
             cases.remove(case)
             skipped_cases.append(case)
 
     for case in cases[:]:
         if ARG("single"):
-            skip = ["low_Mach", "Hypoelasticity", "teno", "Chemistry", "Phase Change model 6", "Axisymmetric", "Transducer", "Transducer Array", "Cylindrical", "HLLD", "Example"]
+            skip = [
+                "low_Mach",
+                "Hypoelasticity",
+                "teno",
+                "Chemistry",
+                "Phase Change model 6",
+                "Axisymmetric",
+                "Transducer",
+                "Transducer Array",
+                "Cylindrical",
+                "HLLD",
+                "Example",
+                "Body-Frame Force",
+                # 200-step acoustic propagation drifts past the single tolerance; the AMR nonpolytropic
+                # pair's override_tol=5e-9 is unsatisfiable below single epsilon
+                "AMR -> 1D -> acoustic",
+                "nonpolytropic",
+                # Single-precision pressure noise (1e-7 of 1e5 Pa over a 1e-5 m cell) accelerates the quiescent gas by ~1e-3 of
+                # the uniform-acceleration signal, and a one-step shift of the contact onset flips the rebound; both exceed the single tolerance.
+                # Double builds agree to 1e-12 across O0, O3 and reldebug.
+                "Constant Acceleration",
+                "Wall Collision",
+                # A Mach 1.66 shock on 12 cells per diameter: single-precision round-off moves the front by about 1e-4 relative at 100,
+                # 200 and 300 steps alike (measured 1.0e-4 to 1.1e-4 against the 1e-4 tolerance), (WENO-JS too).
+                "Shock Curtain",
+                # Single precision moves the near-zero momentum entries of the flow past a slip cylinder (|rho v| of 0.5 against 3e2 in the
+                # bulk) by 2e-4 relative after 50 steps; the lane allows 1e-4. Double builds agree to 1e-7 across GNU and NVHPC on an A100.
+                "Slip Cylinder",
+                # WENO5 weights acting on a near-uniform gas amplify single-precision round-off: the moving-circle mass budget and the
+                # bow-shock stand-off differ from the double golden by up to 9e-3 (absolute) after 100-150 steps, against the 1e-4 tolerance.
+                "Mass Budget",
+                "Bow Shock Standoff",
+            ]
             if any(label in case.trace for label in skip):
                 cases.remove(case)
                 skipped_cases.append(case)
 
     for case in cases[:]:
-        if ARG("gpu"):
+        if ARG("gpu") != "no":
             skip = ["Gauss Seidel"]
             if any(label in case.trace for label in skip):
                 cases.remove(case)
 
+    fc = os.environ.get("FC", "").split(maxsplit=1)
+    fc_version = gpu_fc_version(_compiler_version(fc[0]) if fc else "") if ARG("gpu") != "no" else ""
+    for case in cases[:]:
+        if nvhpc_gpu_known_difference(case.get_uuid(), ARG("gpu"), fc_version):
+            cons.print(f"[yellow]skipped {case.get_uuid()} ({case.trace}): known difference on NVHPC < 25.11 GPU, see #2181[/yellow]")
+            cases.remove(case)
+            skipped_cases.append(case)
+
     # Skip tests that fail under nvfortran in Docker (pass natively/Apptainer):
     #  - 3D_rayleigh_taylor_muscl: segfaults with nvfortran+MPI (seccomp/mprotect)
+    # - the six UUIDs: intermittent post-detected NaN on Lagrangian-bubble goldens with the NVHPC 24.1/24.3 compat
+    #   images; green on 24.5+ and natively. Four are 2D Lagrange cases, two are AMR+Lagrange.
     if os.environ.get("FC") == "nvfortran" and os.path.exists("/.dockerenv"):
         nvhpc_skip_uuids = {}
         nvhpc_skip_traces = {"rayleigh_taylor_muscl"}
@@ -324,6 +465,7 @@ def __filter(cases_) -> typing.Tuple[typing.List[TestCase], typing.List[TestCase
         if not cases:
             raise MFCException(f"--shard {ARG('shard')} matched zero test cases. Total cases before sharding may be less than shard count.")
 
+    changed = None
     if ARG("only_changes") or ARG("select_enforce"):
         import datetime
 
@@ -342,6 +484,20 @@ def __filter(cases_) -> typing.Tuple[typing.List[TestCase], typing.List[TestCase
                 cases = to_run
             else:
                 cons.print("[dim](shadow mode: running full suite; pass --select-enforce to actually skip)[/dim]")
+
+    if ARG("max_tests") > 0:
+        # --no-chemistry drops chemistry cases later; keep them out of the cap's pool.
+        runs = (lambda c: c.to_case().params.get("chemistry", "F") != "T") if ARG("no_chemistry") else (lambda c: True)
+        # Kept whatever the cap: a test whose own files (its golden data) changed, whether or not the coverage
+        # map could be loaded, and the canaries, which selection never skips either.
+        if changed is None and (ARG("only_changes") or ARG("select_enforce")):
+            from .. import common
+            from .coverage import get_changed_files
+
+            changed = get_changed_files(common.MFC_ROOT_DIR, ARG("changes_branch"), explicit=ARG("changed_files"))
+        touched = {m.group(1) for f in changed or () if (m := re.match(r"tests/([0-9A-F]{8})/", f))}
+        cases, capped = cap_evenly(cases, ARG("max_tests"), runs, lambda c: c.get_uuid() in touched or getattr(c, "canary", False))
+        skipped_cases += capped
 
     if ARG("percent") == 100:
         return cases, skipped_cases
@@ -409,7 +565,9 @@ def test():
     global errors, failed_tests, test_start_time  # noqa: PLW0603
 
     test_start_time = time.time()  # Start timing
-    failed_uuids_path = os.path.join(common.MFC_TEST_DIR, "failed_uuids.txt")
+    # One file per shard: concurrent shards share a checkout in CI.
+    shard_tag = f"-{ARG('shard').replace('/', '-of-')}" if ARG("shard") else ""
+    failed_uuids_path = os.path.join(common.MFC_TEST_DIR, f"failed_uuids{shard_tag}.txt")
     cases = list_cases()
 
     # Delete UUIDs that are not in the list of cases from tests/
@@ -444,7 +602,7 @@ def test():
             if slug not in unique:
                 build(code, case.to_input_file())
                 unique.add(slug)
-        build_coverage_map(common.MFC_ROOT_DIR, all_cases, n_jobs=int(ARG("jobs")))
+        build_coverage_map(common.MFC_ROOT_DIR, all_cases, n_jobs=ARG("jobs") or 1)
         return
 
     builders, skipped_cases = __filter(cases)
@@ -504,7 +662,7 @@ def test():
     # because running a test case may cause it to rebuild, and thus
     # interfere with the other test cases. It is a niche feature so we won't
     # engineer around this issue (for now).
-    sched.sched([sched.Task(ppn=case.ppn, func=handle_case, args=[case], load=case.get_cell_count()) for case in cases], ARG("jobs"), ARG("gpus"))
+    sched.sched([sched.Task(ppn=case.ppn, func=handle_case, args=[case], load=case.get_cell_count()) for case in cases], ARG("jobs") or 1, ARG("gpus"))
 
     # Check if we aborted due to high failure rate
     if abort_tests.is_set():
@@ -766,30 +924,44 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
         if pack.has_bad_values():
             raise MFCException(f"Test {case}: NaN or Inf detected in the case.")
 
-        golden_filepath = os.path.join(case.get_dirpath(), "golden.txt")
-        if ARG("generate"):
-            common.delete_file(golden_filepath)
-            pack.save(golden_filepath)
-        else:
-            if not os.path.isfile(golden_filepath):
-                raise MFCException(f"Test {case}: The golden file does not exist! To generate golden files, use the '--generate' flag.")
+        # A run-only case (kind = "smoke") has nothing the packer can read (parallel_io = T emits only restart_data/);
+        # its check is that the run completes with the restart reader's own validation intact.
+        if getattr(case, "kind", "golden") != "smoke":
+            # An empty pack equals an empty golden, so a golden that writes nothing readable would pass vacuously. The packer reads
+            # the serial D/ dump: a case keeping parallel_io = T needs probe output or kind = "smoke".
+            if not pack.entries:
+                raise MFCException(
+                    f"Test {case}: the run produced no output for the golden comparison (D/ is empty). Give the case probe output "
+                    'or register it with kind="smoke" if only its execution is meant to be checked.'
+                )
 
-            golden = packer.load(golden_filepath)
+            _assert_species_bounds(case, pack, cmd.stdout, ARG("single"))
+            _assert_surface_energy_solve(case, cmd.stdout)
 
-            if ARG("add_new_variables"):
-                for pfilepath, pentry in list(pack.entries.items()):
-                    if golden.find(pfilepath) is None:
-                        golden.set(pentry)
-
-                for gfilepath, gentry in list(golden.entries.items()):
-                    if pack.find(gfilepath) is None:
-                        golden.remove(gentry)
-
-                golden.save(golden_filepath)
+            golden_filepath = os.path.join(case.get_dirpath(), "golden.txt")
+            if ARG("generate"):
+                common.delete_file(golden_filepath)
+                pack.save(golden_filepath)
             else:
-                err, msg = packtol.compare(pack, packer.load(golden_filepath), packtol.Tolerance(tol, tol))
-                if msg is not None:
-                    raise MFCException(f"Test {case}: {msg}")
+                if not os.path.isfile(golden_filepath):
+                    raise MFCException(f"Test {case}: The golden file does not exist! To generate golden files, use the '--generate' flag.")
+
+                golden = packer.load(golden_filepath)
+
+                if ARG("add_new_variables"):
+                    for pfilepath, pentry in list(pack.entries.items()):
+                        if golden.find(pfilepath) is None:
+                            golden.set(pentry)
+
+                    for gfilepath, gentry in list(golden.entries.items()):
+                        if pack.find(gfilepath) is None:
+                            golden.remove(gentry)
+
+                    golden.save(golden_filepath)
+                else:
+                    err, msg = packtol.compare(pack, packer.load(golden_filepath), packtol.Tolerance(tol, tol))
+                    if msg is not None:
+                        raise MFCException(f"Test {case}: {msg}")
 
         # Restart roundtrip verification: run to midpoint, restart,
         # and compare restarted output against the straight run.
@@ -818,11 +990,21 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
             if restart_pack.has_bad_values():
                 raise MFCException(f"Test {case}: NaN or Inf detected in restarted output.")
 
-            _, restart_msg = packtol.compare(restart_pack, straight_pack, packtol.Tolerance(tol, tol))
-            if restart_msg is not None:
-                raise MFCException(f"Test {case}: Restart roundtrip mismatch: {restart_msg}")
+            # A run-only case (kind = "smoke") has nothing to compare; any other case must, or the round trip passes vacuously.
+            if getattr(case, "kind", "golden") != "smoke" and not restart_pack.entries:
+                raise MFCException(f"Test {case}: the restart run produced no output to compare (D/ is empty).")
+            # A CFL restart without IBs starts from n_start*t_save, not the checkpoint's true time (which only the IB state
+            # records), so it cannot match the straight run; run_restart checks instead that the checkpoint is not rewritten.
+            if restart_pack.entries and (not case.is_cfl_dt() or case.params.get("ib", "F") == "T"):
+                _, restart_msg = packtol.compare(restart_pack, straight_pack, packtol.Tolerance(tol, tol))
+                if restart_msg is not None:
+                    raise MFCException(f"Test {case}: Restart roundtrip mismatch: {restart_msg}")
 
-        if ARG("test_all"):
+        # Known CCE-only failure (MFlowCode/MFC#1795): the stationary, stable tracer bubble is reported as "No Lagrangian bubbles
+        # remain" on the --test-all re-run only; the primary run and golden comparison still cover it. Remove once resolved.
+        KNOWN_TEST_ALL_FAILURES = {"4C751DAF"}
+
+        if ARG("test_all") and case.get_uuid() not in KNOWN_TEST_ALL_FAILURES:
             case.delete_output()
             # Check timeout before launching the (potentially long) post-process run
             if timeout_flag.is_set():
@@ -831,11 +1013,14 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
             out_filepath = os.path.join(case.get_dirpath(), "out_post.txt")
             common.file_write(out_filepath, cmd.stdout)
 
-            silo_dir = os.path.join(case.get_dirpath(), "silo_hdf5", "p0")
-            if os.path.isdir(silo_dir):
-                for silo_filename in os.listdir(silo_dir):
-                    silo_filepath = os.path.join(silo_dir, silo_filename)
-                    _process_silo_file(silo_filepath, case, out_filepath)
+            # post_process must be checked like the simulation path, or an aborting AMR post-process reader goes unnoticed.
+            if cmd.returncode != 0:
+                cons.print(cmd.stdout)
+                raise MFCException(f"Test {case}: post_process failed to execute.")
+
+            # glob, not isdir+listdir: no window for the directory to vanish in between.
+            for silo_filepath in glob.glob(os.path.join(case.get_dirpath(), "silo_hdf5", "p0", "*")):
+                _process_silo_file(silo_filepath, case, out_filepath)
 
         case.delete_output()
 

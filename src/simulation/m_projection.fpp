@@ -54,7 +54,7 @@ module m_projection
     use m_boundary_common
     use m_eos
     use m_body_forces, only: s_compute_acceleration
-    use m_riemann_state, only: Re_avg_rsx_vf, vel_src_rsx_vf, s_compute_interface_reynolds
+    use m_riemann_state, only: flux_rsx_vf, flux_src_rsx_vf, Re_avg_rsx_vf, vel_src_rsx_vf, s_compute_interface_reynolds
     use m_ibm, only: ib_markers, ib_vblow, ib_blowing
     use m_nvtx
     use m_thermochem, only: num_species, molecular_weights, gas_constant, get_mixture_molecular_weight, &
@@ -314,7 +314,7 @@ contains
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
-        call s_populate_F_igr_buffers(bc_type, solid_sf)
+        call s_populate_scalar_buffers(bc_type, solid_sf)
 
     end subroutine s_build_solid
 
@@ -399,12 +399,12 @@ contains
     !> Advective right-hand side of one direction sweep. Every quantity is carried by the projected face velocity and upwinded on
     !! its sign; the momentum flux is the summed partial-density flux times the upwind velocity, so mass and momentum move with one
     !! operator. Energy is left at zero here and rebuilt from the equation of state after the pressure solve.
-    subroutine s_projection_rhs(id, qfl_rs, qfr_rs, q_prim_vf, flux_vf, rhs_vf, bc_type)
+    subroutine s_projection_rhs(id, qfl_rs, qfr_rs, q_prim_vf, rhs_vf, bc_type)
 
         integer, intent(in)                                                                 :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qfl_rs, qfr_rs
         type(scalar_field), dimension(sys_size), intent(in)                                 :: q_prim_vf
-        type(scalar_field), dimension(sys_size), intent(inout)                              :: flux_vf, rhs_vf
+        type(scalar_field), dimension(sys_size), intent(inout)                              :: rhs_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in)                          :: bc_type
         real(wp)                                                                            :: vf, a_up, ar_up, fm
         logical                                                                             :: up_l, near, ibl
@@ -415,7 +415,7 @@ contains
             ! seams too
             if (ib_blowing) then
                 do i = 1, num_dims
-                    call s_populate_F_igr_buffers(bc_type, ib_vblow(i:i))
+                    call s_populate_scalar_buffers(bc_type, ib_vblow(i:i))
                 end do
             end if
             if (.not. faces_ready) then
@@ -494,24 +494,26 @@ contains
                                     a_up = qfr_rs(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
                                     ar_up = qfr_rs(${SF(' + 1')}$, i)
                                 end if
-                                flux_vf(eqn_idx%adv%beg + i - 1)%sf(${SF('')}$) = real(a_up*vf, stp)
-                                flux_vf(i)%sf(${SF('')}$) = real(ar_up*vf, stp)
+                                flux_rsx_vf(${SF('')}$, eqn_idx%adv%beg + i - 1) = real(a_up*vf, stp)
+                                flux_rsx_vf(${SF('')}$, i) = real(ar_up*vf, stp)
                                 fm = fm + ar_up*vf
                             end do
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, num_dims
                                 if (near .and. up_l) then
-                                    flux_vf(eqn_idx%mom%beg + i - 1)%sf(${SF('')}$) = real(fm*real(q_prim_vf(eqn_idx%mom%beg + i &
-                                            & - 1)%sf(${SF('')}$), wp), stp)
+                                    flux_rsx_vf(${SF('')}$, &
+                                                & eqn_idx%mom%beg + i - 1) = real(fm*real(q_prim_vf(eqn_idx%mom%beg + i &
+                                                & - 1)%sf(${SF('')}$), wp), stp)
                                 else if (near) then
-                                    flux_vf(eqn_idx%mom%beg + i - 1)%sf(${SF('')}$) = real(fm*real(q_prim_vf(eqn_idx%mom%beg + i &
-                                            & - 1)%sf(${SF(' + 1')}$), wp), stp)
+                                    flux_rsx_vf(${SF('')}$, &
+                                                & eqn_idx%mom%beg + i - 1) = real(fm*real(q_prim_vf(eqn_idx%mom%beg + i &
+                                                & - 1)%sf(${SF(' + 1')}$), wp), stp)
                                 else if (up_l) then
-                                    flux_vf(eqn_idx%mom%beg + i - 1)%sf(${SF('')}$) = real(fm*qfl_rs(${SF('')}$, &
-                                            & eqn_idx%mom%beg + i - 1), stp)
+                                    flux_rsx_vf(${SF('')}$, eqn_idx%mom%beg + i - 1) = real(fm*qfl_rs(${SF('')}$, &
+                                                & eqn_idx%mom%beg + i - 1), stp)
                                 else
-                                    flux_vf(eqn_idx%mom%beg + i - 1)%sf(${SF('')}$) = real(fm*qfr_rs(${SF(' + 1')}$, &
-                                            & eqn_idx%mom%beg + i - 1), stp)
+                                    flux_rsx_vf(${SF('')}$, eqn_idx%mom%beg + i - 1) = real(fm*qfr_rs(${SF(' + 1')}$, &
+                                                & eqn_idx%mom%beg + i - 1), stp)
                                 end if
                             end do
                             #:if chemistry
@@ -527,7 +529,7 @@ contains
                                     else
                                         a_up = qfr_rs(${SF(' + 1')}$, i)
                                     end if
-                                    flux_vf(i)%sf(${SF('')}$) = real(fm*a_up, stp)
+                                    flux_rsx_vf(${SF('')}$, i) = real(fm*a_up, stp)
                                 end do
                             #:endif
                             if (near .and. up_l) then
@@ -542,10 +544,10 @@ contains
                             ! The color function is not reconstructed; upwind its cell value
                             if (surface_tension) then
                                 if (up_l) then
-                                    flux_vf(eqn_idx%c)%sf(${SF('')}$) = real(vf*real(q_prim_vf(eqn_idx%c)%sf(${SF('')}$), wp), stp)
+                                    flux_rsx_vf(${SF('')}$, eqn_idx%c) = real(vf*real(q_prim_vf(eqn_idx%c)%sf(${SF('')}$), wp), stp)
                                 else
-                                    flux_vf(eqn_idx%c)%sf(${SF('')}$) = real(vf*real(q_prim_vf(eqn_idx%c)%sf(${SF(' + 1')}$), &
-                                            & wp), stp)
+                                    flux_rsx_vf(${SF('')}$, eqn_idx%c) = real(vf*real(q_prim_vf(eqn_idx%c)%sf(${SF(' + 1')}$), &
+                                                & wp), stp)
                                 end if
                             end if
                         end do
@@ -560,8 +562,8 @@ contains
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, sys_size
                                 if (i /= eqn_idx%E) then
-                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((real(flux_vf(i)%sf(${SF(' - 1')}$), &
-                                           & wp) - real(flux_vf(i)%sf(j, k, l), wp))/${DXV}$(${SV}$), stp)
+                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((real(flux_rsx_vf(${SF(' - 1')}$, i), &
+                                           & wp) - real(flux_rsx_vf(j, k, l, i), wp))/${DXV}$(${SV}$), stp)
                                 end if
                             end do
                             rhs_p(j, k, l) = rhs_p(j, k, l) + (pflx(${SF(' - 1')}$) - pflx(j, k, l))/${DXV}$(${SV}$)
@@ -577,11 +579,10 @@ contains
     !> Face data that the viscous and capillary source fluxes otherwise take from a Riemann solve: interface Reynolds numbers, the
     !! mean face velocity (read only by their energy terms, which the projection rebuilds from the EOS), and for surface tension the
     !! face velocity whose divergence makes the color function advect
-    subroutine s_projection_face_props(id, qfl_rs, qfr_rs, flux_src_vf)
+    subroutine s_projection_face_props(id, qfl_rs, qfr_rs)
 
         integer, intent(in)                                                                 :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qfl_rs, qfr_rs
-        type(scalar_field), dimension(sys_size), intent(inout)                              :: flux_src_vf
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
             real(wp), dimension(3) :: al, ar
@@ -589,24 +590,21 @@ contains
             real(wp), dimension(num_fluids) :: al, ar
         #:endif
         real(wp), dimension(2) :: re_l, re_r
-        integer                :: i, j, k, l, rs1, rs2
+        integer                :: i, j, k, l
 
         #:if chemistry
             real(wp), dimension(num_species) :: Ys_l, Ys_r
             real(wp)                         :: T_l, T_r, W
         #:endif
 
-        rs1 = Re_size(1); rs2 = Re_size(2)
-
         #:for D, SV, COORDS, JB, KB, LB in [(1, 'j', '{SI}, k, l', -1, 0, 0), (2, 'k', 'j, {SI}, l', 0, -1, 0), &
             (3, 'l', 'j, k, {SI}', 0, 0, -1)]
             #:set SF = lambda offs: COORDS.format(SI=SV + offs)
             if (id == ${D}$) then
                 #:if chemistry
-                    $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, al, ar, re_l, re_r, Ys_l, Ys_r, T_l, T_r, W]', &
-                                        & firstprivate='[rs1, rs2]')
+                    $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, al, ar, re_l, re_r, Ys_l, Ys_r, T_l, T_r, W]')
                 #:else
-                    $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, al, ar, re_l, re_r]', firstprivate='[rs1, rs2]')
+                    $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, al, ar, re_l, re_r]')
                 #:endif
                 do l = ${LB}$, p
                     do k = ${KB}$, n
@@ -617,8 +615,8 @@ contains
                                     al(i) = qfl_rs(${SF('')}$, eqn_idx%adv%beg + i - 1)
                                     ar(i) = qfr_rs(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
                                 end do
-                                call s_compute_interface_reynolds(al, re_l, rs1, rs2)
-                                call s_compute_interface_reynolds(ar, re_r, rs1, rs2)
+                                call s_compute_interface_reynolds(al, re_l)
+                                call s_compute_interface_reynolds(ar, re_r)
                                 #:if chemistry
                                     ! A reacting mixture's viscosity is its transport model's, at each face state's T and Y
                                     $:GPU_LOOP(parallelism='[seq]')
@@ -642,7 +640,7 @@ contains
                                 vel_src_rsx_vf(j, k, l, i) = 0.5_wp*(qfl_rs(${SF('')}$, &
                                                & eqn_idx%mom%beg + i - 1) + qfr_rs(${SF(' + 1')}$, eqn_idx%mom%beg + i - 1))
                             end do
-                            if (surface_tension) flux_src_vf(eqn_idx%adv%beg)%sf(j, k, l) = real(uf(j, k, l, ${D}$), stp)
+                            if (surface_tension) flux_src_rsx_vf(j, k, l, eqn_idx%adv%beg) = uf(j, k, l, ${D}$)
                         end do
                     end do
                 end do
@@ -702,11 +700,10 @@ contains
 
     !> Diffusive heating of one direction sweep from the source fluxes (energy -k dT/dn, plus species and their enthalpy with
     !! chemistry): the pressure transport rate gains their divergence's f_dpdt, and the energy rebuilt from p carries it
-    subroutine s_projection_heat(id, q_prim_vf, flux_src_vf)
+    subroutine s_projection_heat(id, q_prim_vf)
 
         integer, intent(in)                                 :: id
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
-        type(scalar_field), dimension(sys_size), intent(in) :: flux_src_vf
         real(wp)                                            :: re
         real(wp), dimension(num_species)                    :: ry
         integer                                             :: i, j, k, l
@@ -718,14 +715,13 @@ contains
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
-                            re = (real(flux_src_vf(eqn_idx%E)%sf(${SF(' - 1')}$), wp) - real(flux_src_vf(eqn_idx%E)%sf(j, k, l), &
-                                  & wp))/${DXV}$(${SV}$)
+                            re = (flux_src_rsx_vf(${SF(' - 1')}$, eqn_idx%E) - flux_src_rsx_vf(j, k, l, eqn_idx%E))/${DXV}$(${SV}$)
                             ry = 0._wp
                             #:if chemistry
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, num_species
-                                    ry(i) = (real(flux_src_vf(eqn_idx%species%beg + i - 1)%sf(${SF(' - 1')}$), &
-                                       & wp) - real(flux_src_vf(eqn_idx%species%beg + i - 1)%sf(j, k, l), wp))/${DXV}$(${SV}$)
+                                    ry(i) = (flux_src_rsx_vf(${SF(' - 1')}$, eqn_idx%species%beg + i - 1) - flux_src_rsx_vf(j, k, &
+                                       & l, eqn_idx%species%beg + i - 1))/${DXV}$(${SV}$)
                                 end do
                             #:endif
                             rhs_p(j, k, l) = rhs_p(j, k, l) + f_dpdt(q_prim_vf, j, k, l, re, ry)
@@ -1356,7 +1352,7 @@ contains
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
-        call s_populate_F_igr_buffers(bc_type, pk_sf)
+        call s_populate_scalar_buffers(bc_type, pk_sf)
         if (any(has_pout)) call s_pout_ghosts()
 
     end subroutine s_pcg_solve

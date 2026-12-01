@@ -1,19 +1,19 @@
-This file was created on 2026-10-03 13:41:53.125934.
+This file was created on 2026-11-16 15:47:02.264887.
 
 mfc.sh:
 
-    Invocation: test --only DA8FCD2D C7927D03 E5B66084 70EC99CE B2EC143C A582B270 9A00542C AE9A7D73 9308DF8D FBB296DA A078904B 5304E59F 5B195322 5CAA4E68 986BC1A2 F200F862 --generate --no-debug -j 4
-    Lock:       mpi=Yes & gpu=Acc & debug=No & reldebug=No & gcov=No & unified=No & single=No & mixed=No & fastmath=No
-    Git:        0956dd2210590697517bfa8b7d58c67f956798b8 on allMachProjection (dirty)
+    Invocation: test --no-mpi --no-gpu -j 12 --generate --only 02BD9B5E 07C54EDD 092A339C 14975B87 2327D66A 41C830CC 48B9D0C4 5304E59F 53A15FFC 70EC99CE 986BC1A2 A078904B A582B270 AAE5C27B B2EC143C B97D4966 C5205982 C7927D03 D33BD146 F52F0D4C
+    Lock:       mpi=No & gpu=No & debug=No & reldebug=No & gcov=No & unified=No & single=No & mixed=No & fastmath=No
+    Git:        7c0a7180725ca739bc880c09d393c681860fc9c3 on master (dirty)
 
 syscheck:
 
     CMake Configuration:
     
-        CMake v3.30.3 on wingtip-gpu3.cc.gatech.edu
+        CMake v4.3.2 on wingtip-gpu3.cc.gatech.edu
     
-        C       : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvc)
-        Fortran : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvfortran)
+        C       : GNU v13.3.0 (/usr/bin/gcc)
+        Fortran : GNU v13.3.0 (/usr/bin/gfortran)
     
         PRE_PROCESS   : OFF
         SIMULATION    : OFF
@@ -22,20 +22,20 @@ syscheck:
         DOCUMENTATION : OFF
         ALL           : OFF
     
-        MPI     : ON
-        OpenACC : ON
+        MPI     : OFF
+        OpenACC : OFF
         OpenMP  : OFF
     
-        Fypp    : /fastscratch/bwilfong3/software/MFC-Wilfong/build/venv/bin/fypp
+        Fypp    : /fastscratch/sbryngelson3/amrpr/short/build/venv/bin/fypp
         Doxygen : 
     
         Build Type : Release
     
     Configuration Environment:
     
-        CC       : nvc
-        CXX      : nvc++
-        FC       : nvfortran
+        CC       : /usr/bin/gcc
+        CXX      : /usr/bin/g++
+        FC       : /usr/bin/gfortran
         OMPI_CC  : 
         OMPI_CXX : 
         OMPI_FC  : 
@@ -44,10 +44,10 @@ simulation:
 
     CMake Configuration:
     
-        CMake v3.30.3 on wingtip-gpu3.cc.gatech.edu
+        CMake v4.3.2 on wingtip-gpu3.cc.gatech.edu
     
-        C       : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvc)
-        Fortran : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvfortran)
+        C       : GNU v13.3.0 (/usr/bin/gcc)
+        Fortran : GNU v13.3.0 (/usr/bin/gfortran)
     
         PRE_PROCESS   : OFF
         SIMULATION    : ON
@@ -56,54 +56,20 @@ simulation:
         DOCUMENTATION : OFF
         ALL           : OFF
     
-        MPI     : ON
-        OpenACC : ON
+        MPI     : OFF
+        OpenACC : OFF
         OpenMP  : OFF
     
-        Fypp    : /fastscratch/bwilfong3/software/MFC-Wilfong/build/venv/bin/fypp
+        Fypp    : /fastscratch/sbryngelson3/amrpr/short/build/venv/bin/fypp
         Doxygen : 
     
         Build Type : Release
     
     Configuration Environment:
     
-        CC       : nvc
-        CXX      : nvc++
-        FC       : nvfortran
-        OMPI_CC  : 
-        OMPI_CXX : 
-        OMPI_FC  : 
-
-pre_process:
-
-    CMake Configuration:
-    
-        CMake v3.30.3 on wingtip-gpu3.cc.gatech.edu
-    
-        C       : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvc)
-        Fortran : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvfortran)
-    
-        PRE_PROCESS   : ON
-        SIMULATION    : OFF
-        POST_PROCESS  : OFF
-        SYSCHECK      : OFF
-        DOCUMENTATION : OFF
-        ALL           : OFF
-    
-        MPI     : ON
-        OpenACC : ON
-        OpenMP  : OFF
-    
-        Fypp    : /fastscratch/bwilfong3/software/MFC-Wilfong/build/venv/bin/fypp
-        Doxygen : 
-    
-        Build Type : Release
-    
-    Configuration Environment:
-    
-        CC       : nvc
-        CXX      : nvc++
-        FC       : nvfortran
+        CC       : /usr/bin/gcc
+        CXX      : /usr/bin/g++
+        FC       : /usr/bin/gfortran
         OMPI_CC  : 
         OMPI_CXX : 
         OMPI_FC  : 
@@ -112,10 +78,10 @@ post_process:
 
     CMake Configuration:
     
-        CMake v3.30.3 on wingtip-gpu3.cc.gatech.edu
+        CMake v4.3.2 on wingtip-gpu3.cc.gatech.edu
     
-        C       : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvc)
-        Fortran : NVHPC v26.3.0 (/fastscratch/bwilfong3/software/hpc_sdk_26_3/Linux_x86_64/26.3/compilers/bin/nvfortran)
+        C       : GNU v13.3.0 (/usr/bin/gcc)
+        Fortran : GNU v13.3.0 (/usr/bin/gfortran)
     
         PRE_PROCESS   : OFF
         SIMULATION    : OFF
@@ -124,20 +90,54 @@ post_process:
         DOCUMENTATION : OFF
         ALL           : OFF
     
-        MPI     : ON
-        OpenACC : ON
+        MPI     : OFF
+        OpenACC : OFF
         OpenMP  : OFF
     
-        Fypp    : /fastscratch/bwilfong3/software/MFC-Wilfong/build/venv/bin/fypp
+        Fypp    : /fastscratch/sbryngelson3/amrpr/short/build/venv/bin/fypp
         Doxygen : 
     
         Build Type : Release
     
     Configuration Environment:
     
-        CC       : nvc
-        CXX      : nvc++
-        FC       : nvfortran
+        CC       : /usr/bin/gcc
+        CXX      : /usr/bin/g++
+        FC       : /usr/bin/gfortran
+        OMPI_CC  : 
+        OMPI_CXX : 
+        OMPI_FC  : 
+
+pre_process:
+
+    CMake Configuration:
+    
+        CMake v4.3.2 on wingtip-gpu3.cc.gatech.edu
+    
+        C       : GNU v13.3.0 (/usr/bin/gcc)
+        Fortran : GNU v13.3.0 (/usr/bin/gfortran)
+    
+        PRE_PROCESS   : ON
+        SIMULATION    : OFF
+        POST_PROCESS  : OFF
+        SYSCHECK      : OFF
+        DOCUMENTATION : OFF
+        ALL           : OFF
+    
+        MPI     : OFF
+        OpenACC : OFF
+        OpenMP  : OFF
+    
+        Fypp    : /fastscratch/sbryngelson3/amrpr/short/build/venv/bin/fypp
+        Doxygen : 
+    
+        Build Type : Release
+    
+    Configuration Environment:
+    
+        CC       : /usr/bin/gcc
+        CXX      : /usr/bin/g++
+        FC       : /usr/bin/gfortran
         OMPI_CC  : 
         OMPI_CXX : 
         OMPI_FC  : 
@@ -160,7 +160,7 @@ CPU:
     Core(s) per socket:                      32
     Socket(s):                               2
     Stepping:                                6
-    CPU(s) scaling MHz:                      45%
+    CPU(s) scaling MHz:                      39%
     CPU max MHz:                             3200.0000
     CPU min MHz:                             800.0000
     BogoMIPS:                                4000.00
