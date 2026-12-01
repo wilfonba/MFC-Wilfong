@@ -21,9 +21,7 @@ module m_global_parameters
 
     real(wp) :: wall_time = 0
     real(wp) :: wall_time_avg = 0
-    integer  :: proj_pcg_iters = 0    !< Projection pressure-solve iterations of the last time step, summed over its stages
     integer  :: sts_stages = 0        !< RKL2 stages of the last time step's super-time-stepped diffusion (diff_sts)
-    real(wp) :: proj_pcg_res = 0._wp  !< Largest final pressure-solve residual of the last time step, relative to its initial one
 
     ! Logistics
     integer :: num_procs  !< Number of processors
@@ -316,6 +314,9 @@ module m_global_parameters
     $:GPU_DECLARE(create='[t_rhs, pb_ts, mv_ts]')
     $:GPU_DECLARE(create='[amr_npb, amr_nst]')
 
+    integer  :: proj_pcg_iters = 0    !< Pressure-solve iterations of the last time step, summed over its stages
+    real(wp) :: proj_pcg_res = 0._wp  !< Largest final pressure-solve residual of the last time step, relative to its initial one
+
     !> @name lagrangian subgrid bubble parameters
     !> lag_params: auto-generated in generated_decls.fpp
     !> @{!
@@ -550,23 +551,24 @@ contains
         bulk_stress = .false.
         any_non_newtonian = .false.
         num_igr_iters = dflt_num_igr_iters
-        proj_method = .false.
         diff_sts = .false.
         diff_sts_max = 64
+        num_igr_warm_start_iters = dflt_num_igr_warm_start_iters
+        alf_factor = dflt_alf_factor
+        proj_method = .false.
         proj_tol = 1.e-6_wp
         proj_max_iters = 100
         proj_max_acfl = 0._wp
         proj_mg_omega = 1.8_wp
         proj_mg_sweeps = 2
         proj_mg_kcycle = -1
-        proj_mg_k_ranks = 1024  ! Frontier, 300^3 cells per rank
+        proj_mg_k_ranks = 1024
         proj_mg_bottom = -1
-        proj_mg_cg_ranks = 8192  ! Frontier, 300^3 cells per rank
+        proj_mg_cg_ranks = 8192
         proj_mg_trunc = 1._wp
         proj_lag_corr = 1
+        proj_woods_modulus = .false.
         surface_tension_model = surface_tension_model_conservative
-        num_igr_warm_start_iters = dflt_num_igr_warm_start_iters
-        alf_factor = dflt_alf_factor
 
         #:if not MFC_CASE_OPTIMIZATION
             mapped_weno = .false.

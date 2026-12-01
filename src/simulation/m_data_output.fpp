@@ -51,6 +51,13 @@ module m_data_output
     integer(8) :: rt_clock0 = 0_8  !< system_clock count when run_time.inf was opened
     !> @}
 
+    !> @name Projection (proj_method) extrema over all the time-steps
+    !> @{
+    real(wp) :: acfl_max       !< Acoustic CFL maximum; ICFL is advective under the projection
+    integer  :: pcg_iters_max  !< Most pressure-solve iterations in one time step
+    real(wp) :: pcg_res_max    !< Largest final relative pressure-solve residual of any time step
+    !> @}
+
     type(scalar_field), allocatable, dimension(:) :: q_cons_temp_ds
 
     !> Per-body history files, one fixed-width text record per body per recorded step (s_write_ib_record): reals per record, and the
@@ -122,7 +129,7 @@ contains
 
         write (3, '(A)') ''; write (3, '(A)') ''
 
-        ! Columns two blanks apart; reals and AMR cell counts to four significant digits (ES10.3), other counts exact
+        ! Columns two blanks apart; reals and AMR cell counts to four significant digits (ES10.3), bubble count exact
         write (3, '(A9,3(2X,A10))', advance="no") 'Time-step', 'dt', 'Time', trim(merge('AdvCFL Max', 'ICFL Max  ', proj_method))
         if (proj_method) write (3, '(2X,A10,2X,A7,2X,A10)', advance="no") 'AcCFL Max', 'PCG its', 'PCG res'
         if (surface_tension) write (3, '(2X,A10)', advance="no") 'CCFL Max'
@@ -274,6 +281,16 @@ contains
 
                         call s_compute_stability_from_dt(vel, c, rho, Re, alpha, alpha_rho, Dth, j, k, l, icfl, vcfl, Rc, ccfl, &
                                                          & tcfl)
+
+                        ! Acoustics are implicit under the projection: report their CFL, then make ICFL advective (Cartesian only)
+                        if (proj_method) then
+                            acfl_max_loc = max(acfl_max_loc, icfl)
+                            icfl = dt*abs(vel(1))/dx(j)
+                            if (n > 0) icfl = max(icfl, dt*abs(vel(2))/dy(k))
+                            #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
+                                if (p > 0) icfl = max(icfl, dt*abs(vel(3))/dz(l))
+                            #:endif
+                        end if
                         if (amr_on) call s_amr_scale_stability(amr_cfl_rf(j, k, l), pw1, pw2, pw3, icfl, vcfl, Rc, ccfl, tcfl)
 
                         icfl_max_loc = max(icfl_max_loc, icfl)

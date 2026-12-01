@@ -197,7 +197,8 @@ contains
                 Ys(i) = q_prim_vf(eqn_idx%species%beg + i - 1)%sf(j, k, l)
             end do
             T = q_T_sf%sf(j, k, l)
-            if (chem_params%diffusion) then
+            ! chem_params%transport_dt limits dt by the same transport itself
+            if (chem_params%diffusion .and. .not. chem_params%transport_dt) then
                 call get_mixture_specific_heat_cv_mass(T, Ys, cv)
                 if (chem_params%transport_model == 1) then
                     call get_mixavg_transport_state(pres, T, Ys, W, Xs, Dk, lam)

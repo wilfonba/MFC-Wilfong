@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
+"""
+2D lid-driven cavity at Re = 5000 (lid speed 0.5, rho = 1, Re(1) = 1/mu = 1e4) with the all-Mach pressure projection: a single
+ideal gas, no-slip walls, the top one moving. --explicit runs the explicit HLLC solver (low_Mach = 2) at the acoustic limit
+instead.
+"""
+
+import argparse
 import json
 
-eps = 1e-6
+parser = argparse.ArgumentParser(description="2D lid-driven cavity, all-Mach pressure projection")
+parser.add_argument("--explicit", action="store_true", help="explicit HLLC (low_Mach = 2) at the acoustic limit instead of the projection")
+args, _ = parser.parse_known_args()
+
 # Configuring case dictionary
 print(
     json.dumps(
@@ -13,8 +23,8 @@ print(
             "x_domain%end": 1.0,
             "y_domain%beg": 0.0,
             "y_domain%end": 1.0,
-            "m": 999,
-            "n": 999,
+            "m": 199,
+            "n": 199,
             "p": 0,
             "cfl_adap_dt": "T",
             "cfl_target": 0.8,
@@ -25,7 +35,7 @@ print(
             "num_patches": 1,
             "model_eqns": "5eq",
             "alt_soundspeed": "F",
-            "num_fluids": 2,
+            "num_fluids": 1,
             "mpp_lim": "F",
             # "mixture_err": "T",
             "time_stepper": "rk3",
@@ -44,8 +54,7 @@ print(
             "bc_y%end": -16,
             "bc_y%ve1": 0.5,
             "viscous": "T",
-            "proj_method": "T",
-            "proj_max_acfl": 200,
+            **({"low_Mach": 2} if args.explicit else {"proj_method": "T", "proj_max_acfl": 200}),
             # Formatted Database Files Structure Parameters
             "format": "silo",
             "precision": "double",
@@ -62,17 +71,12 @@ print(
             "patch_icpp(1)%vel(1)": 0,
             "patch_icpp(1)%vel(2)": 0.0,
             "patch_icpp(1)%pres": 5,
-            "patch_icpp(1)%alpha_rho(1)": 0.5,
-            "patch_icpp(1)%alpha(1)": 0.5,
-            "patch_icpp(1)%alpha_rho(2)": 0.5,
-            "patch_icpp(1)%alpha(2)": 0.5,
+            "patch_icpp(1)%alpha_rho(1)": 1.0,
+            "patch_icpp(1)%alpha(1)": 1.0,
             # Fluids Physical Parameters
             "fluid_pp(1)%gamma": 1.0 / (1.4 - 1.0),
             "fluid_pp(1)%eos": "ideal_gas",
             "fluid_pp(1)%Re(1)": 1e4,
-            "fluid_pp(2)%gamma": 1.0 / (1.4 - 1.0),
-            "fluid_pp(2)%eos": "ideal_gas",
-            "fluid_pp(2)%Re(1)": 1e4,
         }
     )
 )

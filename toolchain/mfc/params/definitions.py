@@ -392,7 +392,9 @@ CONSTRAINTS = {
     "t_save": {"min": 0},
     "t_step_save": {"min": 1},
     "t_step_print": {"min": 1},
+    "proj_tol": {"min": 0},
     "proj_max_iters": {"min": 1},
+    "proj_max_acfl": {"min": 0},
     "proj_mg_sweeps": {"min": 1},
     "proj_mg_kcycle": {"min": -1},
     "proj_mg_k_ranks": {"min": 1},
@@ -443,7 +445,6 @@ DEPENDENCIES = {
     "model_eqns": {
         "when_value": {
             2: {"requires": ["num_fluids"]},
-            3: {"requires_value": {"riemann_solver": [2], "avg_state": [2], "wave_speeds": [1]}},
         }
     },
     "viscous": {
@@ -897,6 +898,7 @@ def _load():
         "igr",
         "proj_method",
         "diff_sts",
+        "proj_woods_modulus",
         "down_sample",
         "old_grid",
         "old_ic",
@@ -1677,6 +1679,7 @@ _nv(
     "proj_mg_cg_ranks",
     "proj_mg_trunc",
     "proj_lag_corr",
+    "proj_woods_modulus",
     "surface_tension_model",
 )
 # post_process reads the `amr` flag (only) to overlay the refined fine blocks on the coarse

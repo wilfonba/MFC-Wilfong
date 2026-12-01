@@ -583,7 +583,7 @@ The table lists the fluid material parameters, which define the material propert
 When these parameters are undefined, fluids are treated as inviscid.
 Details of implementation of viscosity in MFC can be found in \cite Coralic15.
 
-- `fluid_pp(i)%%k_therm` sets the thermal conductivity of the $i$-th fluid, in units consistent with the rest of the (non-dimensional) case. A positive value on any fluid activates Fourier heat conduction, which adds \f$\nabla\cdot(k\nabla T)\f$ to the energy equation using the thermal-equilibrium mixture temperature and \f$k = \sum_i \alpha_i k_i\f$ (see @ref equations "Equations"). Heat conduction requires `fluid_pp(i)%%cv` to be positive on every fluid that sets it (the mixture temperature is undefined without \f$c_v\f$). It also requires `model_eqns = 2` or `model_eqns = 3` (the mixture conductivity is weighted by volume fractions that `model_eqns = 1` does not carry). In addition, `fluid_pp(i)%%eos` must be the stiffened-gas or ideal-gas equation of state. Conduction, which is independent of `viscous` and can be enabled in an otherwise inviscid run, is not supported with `igr`, nor with `chemistry` (which already carries its own mixture-averaged conduction through `chem_params%%diffusion`). With `proj_method` the conducted heat enters the pressure equation, \f$\partial_t p \mathrel{+}= -\nabla\cdot\mathbf{q}/\Gamma\f$, and the energy follows from the solved pressure; it stays explicit, so the thermal limit (`TCFL`) often sets the time step.
+- `fluid_pp(i)%%k_therm` sets the thermal conductivity of the $i$-th fluid, in units consistent with the rest of the (non-dimensional) case. A positive value on any fluid activates Fourier heat conduction, which adds \f$\nabla\cdot(k\nabla T)\f$ to the energy equation using the thermal-equilibrium mixture temperature and \f$k = \sum_i \alpha_i k_i\f$ (see @ref equations "Equations"). Heat conduction requires `fluid_pp(i)%%cv` to be positive on every fluid that sets it (the mixture temperature is undefined without \f$c_v\f$). It also requires `model_eqns = 2` or `model_eqns = 3` (the mixture conductivity is weighted by volume fractions that `model_eqns = 1` does not carry). In addition, `fluid_pp(i)%%eos` must be the stiffened-gas or ideal-gas equation of state. Conduction, which is independent of `viscous` and can be enabled in an otherwise inviscid run, is not supported with `igr`, nor with `chemistry` (which already carries its own mixture-averaged conduction through `chem_params%%diffusion`). With `proj_method` the conducted heat enters the pressure equation, \f$\partial_t p \mathrel{+}= -\nabla\cdot\mathbf{q}/\Gamma\f$, and the energy follows from the solved pressure. It stays explicit, so the thermal limit (`TCFL`) often sets the time step.
 
 - `fluid_pp(i)%%cv`, `fluid_pp(i)%%qv`, and `fluid_pp(i)%%qvp` define $c_v$, $q$, and $q'$ as parameters of the $i$-th fluid in the stiffened gas equation of state.
 
@@ -679,18 +679,19 @@ See @ref equations "Equations" for the mathematical models these parameters cont
 | `igr_iter_solver`          | Integer | Solution method for IGR elliptic solve [1] Jacobi [2] Gauss-Seidel |
 | `num_igr_iters`            | Integer | Number of iterations for for the IGR elliptic solve (default 2) |
 | `num_igr_warm_start_iters` | Integer | Number of iterations for the IGR elliptic solve at the first time step (default 50) |
-| `proj_method`              | Logical | All-Mach pressure projection: the pressure is solved implicitly, so the time step is limited by the flow speed rather than the sound speed. The five-equation model advects alpha, so a mixed interface cell compresses with the advected mixture's stiff modulus rather than Wood's: gas bubbles barely expand or contract with pressure (default F) |
-| `proj_tol`                 | Real    | Projection pressure-solve tolerance, relative to the initial residual (default 1e-6)  |
+| `proj_method` †            | Logical | All-Mach pressure projection (default F) |
+| `proj_tol`                 | Real    | Projection solve tolerance, relative to the initial residual (default 1e-6) |
 | `proj_max_iters`           | Integer | Maximum iterations of the projection pressure solve (default 100) |
-| `proj_mg_omega`            | Real    | Multigrid coarse-grid correction scale in the pressure solve for Poisson-like (low-Mach) levels, in (0, 2); each level eases it toward 1 as compressibility dominates (default 1.8) |
-| `proj_mg_sweeps`           | Integer | Symmetric red-black smoothing sweeps per multigrid level in the pressure solve (default 2) |
-| `proj_mg_kcycle`           | Integer | Multigrid levels between Krylov (K-cycle) coarse corrections in the pressure solve: every that many levels the coarse problem gets two flexible-CG steps instead of one cycle, which keeps iteration counts from growing with the grid. 0 for plain V-cycles; -1 chooses per solve: V-cycles when the hierarchy is truncated (`proj_mg_trunc`), else by rank count (V-cycles below `proj_mg_k_ranks`, 2 at or above it) (default -1). See [Projection method iterative solve tuning](#sec-projection-solve-tuning) |
-| `proj_mg_k_ranks`          | Integer | With `proj_mg_kcycle = -1`, the rank count at and above which K-cycles (every 2 levels) replace V-cycles in solves that reach the bottom, untruncated (default 1024, measured on OLCF Frontier) |
-| `proj_mg_bottom`           | Integer | Pressure-solve multigrid bottom solve, the problem left at one cell per rank, gathered to every rank: [1] exact (dense factorization up to 128 cells, else CG) [2] one V-cycle that coarsens it further; -1 chooses: exact with V-cycles up to `proj_mg_cg_ranks` ranks, else the V-cycle (default -1) |
-| `proj_mg_cg_ranks`         | Integer | With `proj_mg_bottom = -1` and V-cycles, the largest rank count solved exactly; past it the cost of an exact bottom solve, which every rank repeats, outgrows the iterations it saves (default 8192, measured on OLCF Frontier) |
-| `proj_mg_trunc`            | Real    | Stop the pressure-solve multigrid at the first level whose spacing spans this many screening lengths (about c*dt, the acoustic CFL in cells), smoothing that level and skipping the coarser ones and the gathered bottom solve. 0 never truncates (default 1). See [Projection method iterative solve tuning](#sec-projection-solve-tuning) |
-| `proj_lag_corr`            | Integer | Stage-lag correction: each stage transports with the face velocity from before the pressure solve, and this moves the transported variables by the difference afterwards. 0 off, 1 partial densities and volume fractions (keeps density on the isentrope of its pressure), 2 also momentum (default 1) |
-| `proj_max_acfl`            | Real    | With `cfl_adap_dt` or `cfl_const_dt`, caps the projection time step at this multiple of the explicit acoustic one (default 0: advective limit only). With `cfl_adap_dt` the first step is acoustic-limited and `dt` then grows by at most `ramp_ratio` (default 1.1 here) per step |
+| `proj_mg_omega`            | Real    | Multigrid coarse-grid correction scale for Poisson-like (low-Mach) levels, in (0, 2) (default 1.8) |
+| `proj_mg_sweeps`           | Integer | Symmetric red-black smoothing sweeps per multigrid level (default 2) |
+| `proj_mg_kcycle`           | Integer | Multigrid levels between K-cycle coarse corrections: [-1] automatic [0] V-cycles [N] every N levels (default -1) |
+| `proj_mg_k_ranks`          | Integer | Rank count at and above which `proj_mg_kcycle = -1` uses K-cycles (default 1024) |
+| `proj_mg_bottom`           | Integer | Multigrid bottom solve: [-1] automatic [1] exact [2] V-cycle (default -1) |
+| `proj_mg_cg_ranks`         | Integer | Largest rank count that `proj_mg_bottom = -1` solves exactly (default 8192) |
+| `proj_mg_trunc`            | Real    | Multigrid truncation depth, in screening lengths; 0 never truncates (default 1) |
+| `proj_lag_corr`            | Integer | Stage-lag correction: [0] off [1] partial densities and volume fractions [2] also momentum (default 1) |
+| `proj_woods_modulus`       | Logical | Six-equation model: solve with Wood's modulus instead of the frozen one (default F) |
+| `proj_max_acfl`            | Real    | Cap on the projection time step, as a multiple of the explicit acoustic one (default 0: no cap) |
 
 - \* Options that work only with `model_eqns = 2`.
 - \f$^\dagger\f$ Options that work only with ``cyl_coord = 'F'``.
@@ -811,6 +812,38 @@ The validator rejects `weno_Re_flux = T` with `weno_avg = F`. Without the averag
   - For hypoelastic HLLD, use characteristic boundary conditions (`bc_{x,y,z}%%beg/end` between -5 and -12) only where the domain boundary remains in a fluid region throughout the simulation. Keep material interfaces and solids out of the nearby cells used by the boundary calculation. A material present only at the numerical volume-fraction floor is allowed, even if it has nonzero `G`. These boundaries treat acoustic waves only. `alt_soundspeed` is supported.
 
 - `riemann_hypo_ADC`: Enables anti-diffusion correction (ADC) for hypoelastic HLLC or HLLD. It blends the HLLC/HLLD flux locally toward the more diffusive HLL flux where a jump sensor (total normal stress, tangential velocity, and tangential stress) detects a strong contact or material interface. This improves robustness and reduces interfacial overshoots. Where the sensor activates, this gain in robustness comes at the expense of contact and shear resolution. `ADC_kappa` (default 1.0) scales the reference jump that normalizes the sensor. Smaller values blend more toward HLL (more diffusive and robust). The option is off by default, and leaving it off is recommended. In MFC's tested hypoelastic cases, including strong shock-interface interactions, HLLD is stable and accurate without ADC. The option is a robustness fallback intended for regimes with intense shocks and intense shear at material interfaces.
+
+- `proj_method` advances the five-equation (`model_eqns = 2`) or six-equation (`model_eqns = 3`) model with the pressure solved implicitly, so the time step is limited by the flow speed rather than the sound speed (see @ref equations "Equations").
+The pressure solve replaces the Riemann solver: `riemann_solver`, `wave_speeds` and `avg_state` are optional and ignored, and `low_Mach` is not allowed.
+The `proj_mg_*` parameters set the multigrid preconditioner of the pressure solve; the defaults suit most cases, and [Projection method iterative solve tuning](#sec-projection-solve-tuning) explains how to choose them.
+
+- `proj_mg_omega` scales the coarse-grid correction on Poisson-like (low-Mach) levels; each level eases it toward 1 as compressibility dominates.
+It must lie in (0, 2) for the preconditioner to stay symmetric positive definite.
+
+- `proj_mg_kcycle` sets how often a K-cycle replaces a V-cycle's coarse correction with two flexible-CG steps, which keeps iteration counts from growing with the grid:
+  - `-1` (default): V-cycles when the hierarchy is truncated (`proj_mg_trunc`); otherwise V-cycles below `proj_mg_k_ranks` ranks and K-cycles every 2 levels at or above it.
+  - `0`: plain V-cycles.
+  - `N > 0`: a K-cycle every `N` levels.
+
+- `proj_mg_k_ranks` is the rank count at and above which `proj_mg_kcycle = -1` uses K-cycles (every 2 levels) in solves that reach the bottom untruncated.
+
+- `proj_mg_bottom` selects the bottom solve, the problem left at one cell per rank, gathered to every rank:
+  - `-1` (default): exact with V-cycles up to `proj_mg_cg_ranks` ranks, else the V-cycle.
+  - `1`: exact (dense factorization up to 128 cells, else CG).
+  - `2`: one V-cycle that coarsens it further.
+
+- `proj_mg_cg_ranks` is the largest rank count that `proj_mg_bottom = -1` solves exactly, with V-cycles. Past it, the cost of an exact bottom solve, which every rank repeats, outgrows the iterations it saves.
+
+- `proj_mg_trunc` stops the multigrid at the first level whose spacing spans this many screening lengths (about c*dt, the acoustic CFL in cells). That level is only smoothed; the coarser levels and the gathered bottom solve are skipped. `0` never truncates.
+
+- `proj_lag_corr` corrects the stage lag: each stage transports with the face velocity from before the pressure solve, and the correction moves the transported variables by the difference afterwards.
+  - `0`: off.
+  - `1` (default): partial densities and volume fractions, which keeps density on the isentrope of its pressure.
+  - `2`: also momentum.
+
+- `proj_woods_modulus` uses the Wood's modulus rather than the frozen modulus sum(alpha_k K_k).
+
+- `proj_max_acfl` caps the projection time step, with `cfl_adap_dt` or `cfl_const_dt`, at this multiple of the explicit acoustic one. With the default, 0, only the advective limit applies, so these modes need a positive value or a body force to bound `dt` for fluid at rest. With `cfl_adap_dt` the first step is acoustic-limited and `dt` then grows by at most `ramp_ratio` per step (1.1 when `ramp_ratio` is unset).
 
 #### Boundary Condition Patches {#boundary-condition-patches}
 
@@ -1175,7 +1208,7 @@ This table lists the sub-grid bubble model parameters, which both the ensemble-a
 - `bubble_model` specifies a model for spherical bubble dynamics by an integer of `1`, `2`, or `3`,
 where `bubble_model = 1`, `2`, and `3` correspond to the Gilmore, Keller-Miksis, and Rayleigh-Plesset models, respectively.
 
-- `bub_pp` specifies simulation parameters for the EE and/or EL bubble model. 
+- `bub_pp` specifies simulation parameters for the EE and/or EL bubble model.
 
 Implementation of the parameters into the model follows \cite Ando10.
 
@@ -1868,11 +1901,11 @@ The above variables are used for all simulations.
 
 The above variables correspond to optional physics.
 
-## Appendix: Projection method iterative solve tuning {#sec-projection-solve-tuning}
+## Projection method iterative solve tuning {#sec-projection-solve-tuning}
 
 With ``proj_method = 'T'``, every Runge-Kutta stage solves a Helmholtz-type equation for the pressure.
 This solve usually dominates the cost of a time step, and its parameters trade cost per iteration against the number of iterations.
-The defaults suit most cases; this appendix explains what each parameter does and how to choose values for a new machine or an unusual problem.
+The defaults suit most cases; this section explains what each parameter does and how to choose values for a new machine or an unusual problem.
 
 ### How the solve works
 
@@ -1941,4 +1974,3 @@ If a production case differs strongly from the one used to tune, check its "PCG 
 
 Different solver settings agree to within the solve tolerance, not bit for bit.
 Keep them fixed when comparing runs exactly, for example in regression tests.
-

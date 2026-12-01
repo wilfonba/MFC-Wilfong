@@ -85,7 +85,7 @@ case = {
     "rdma_mpi": "F",
     "bubbles_lagrange": "F",
     "lag_params%nBubs_glb": 1,
-    "lag_params%solver_approach": 0,
+    "lag_params%coupling": 1,
     "lag_params%cluster_type": 2,
     "lag_params%pressure_corrector": "F",
     "lag_params%smooth_type": 1,
@@ -131,9 +131,21 @@ mods = {}
 
 if "post_process" in ARGS["mfc"]["targets"]:
     mods = {"parallel_io": "T", "cons_vars_wrt": "T", "prim_vars_wrt": "T", "alpha_rho_wrt(1)": "T", "rho_wrt": "T", "mom_wrt(1)": "T", "vel_wrt(1)": "T", "E_wrt": "T", "pres_wrt": "T", "alpha_wrt(1)": "T", "gamma_wrt": "T", "heat_ratio_wrt": "T", "pi_inf_wrt": "T", "pres_inf_wrt": "T", "c_wrt": "T"}
+    if ARGS["mfc"].get("single"):
+        # BASE_CFG asks for double post output (precision = 2), which the validator rightly rejects on a
+        # --single build. This guard must live HERE: the generated case embeds the post params directly,
+        # so a fix in get_post_process_mods (tried first) never reaches the test path.
+        mods["precision"] = 1
+    if not ARGS["mfc"].get("mpi", True):
+        # parallel_io = T requires an MPI build; a --no-mpi lane reads post_process input from the serial files.
+        mods["parallel_io"] = "F"
     if case['p'] != 0:
         mods.update({"fd_order": 1, "omega_wrt(1)": "T", "omega_wrt(2)": "T", "omega_wrt(3)": "T"})
+        # Particles need fd_order 2 or 4, which also suits the vorticity output
+        if case.get('particles_lagrange') == 'T':
+            mods.pop('fd_order')
 else:
     mods = {"parallel_io": "F", "prim_vars_wrt": "F"}
+
 
 print(json.dumps({**case, **mods}))

@@ -36,7 +36,7 @@ contains
         logical, intent(in)                                      :: on_block
         type(scalar_field), intent(inout), optional              :: q_T_sf
 
-        ! The projection applies body forces itself
+        ! the projection applies body forces in its pressure solve
 
         if (bodyForces .and. .not. proj_method) call s_apply_bodyforces(q_cons, q_prim, rhs, ldt, on_block, q_T_sf)
         if (synthetic_turbulence) call s_apply_synthetic_turbulence_force(q_cons, q_prim, rhs, ldt)
@@ -60,7 +60,8 @@ contains
     !> Whether s_stage_hooks_pre_ib does anything on a fine block (it costs a frame swap there).
     pure logical function f_stage_hooks_pre_ib_on_block() result(on)
 
-        on = bodyForces .or. synthetic_turbulence .or. (model_eqns == model_eqns_6eq .and. (.not. relax)) .or. adv_n
+        on = (bodyForces .and. .not. proj_method) .or. synthetic_turbulence .or. (model_eqns == model_eqns_6eq .and. (.not. relax) &
+              & ) .or. adv_n
 
     end function f_stage_hooks_pre_ib_on_block
 

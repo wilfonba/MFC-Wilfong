@@ -61,8 +61,6 @@ module m_time_steppers
     integer, private                              :: num_probe_ts
     !> The projection's first adaptive step is acoustic-limited: from rest nothing bounds the pressure-driven accelerations
     logical, private :: proj_dt_seeded = .false.
-    !> Growth cap for the projection's adaptive step when ramp_ratio is unset
-    real(wp), parameter, private :: proj_ramp_default = 1.1_wp
     !> Max dt*(species loss rate) of the explicit reaction source over the run
     real(wp), private :: chem_stiff_max = 0._wp
     logical, private  :: visc_cap_warned = .false.  !< The one-time notice that visc_dt_cap limits the step was printed
@@ -616,8 +614,7 @@ contains
                 $:END_GPU_PARALLEL_LOOP()
             end if
 
-            if (proj_method) call s_projection_apply(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s, 1), &
-                & rk_coef(s, 2), rk_coef(s, 3), rk_coef(s, 4), s)
+            if (proj_method) call s_projection_apply(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s)
 
             call s_stage_hooks_pre_ib(q_cons_ts(1)%vf, q_prim_vf, rhs_vf, rk_coef(s, 3)*dt/rk_coef(s, 4), .false., q_T_sf)
 
@@ -845,7 +842,13 @@ contains
                                 ! Compute mixture sound speed; the projection solves the acoustics implicitly, so only the flow
                                 ! limits dt, up to an optional cap of proj_max_acfl times the acoustic step
                                 call s_compute_speed_of_sound(pres, rho, gamma, pi_inf, alpha, c, alpha_rho)
-                                if (proj_method .and. .not. proj_ac) c = merge(c/proj_max_acfl, 0._wp, proj_max_acfl > 0._wp)
+                                if (proj_method .and. .not. proj_ac) then
+                                    if (proj_max_acfl > 0._wp) then
+                                        c = c/proj_max_acfl
+                                    else
+                                        c = 0._wp
+                                    end if
+                                end if
 
                                 if (any_non_newtonian) then
                                     Re(1) = 0._wp
