@@ -30,8 +30,8 @@ module m_projection
     implicit none
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
-        & s_projection_rates, s_projection_apply, s_projection_frame, s_finalize_projection_module, proj_phase_system, &
-        & proj_phase_correct
+        & s_projection_rates, s_projection_apply, s_projection_frame, s_projection_regrid_begin, s_projection_regrid_end, &
+        & s_finalize_projection_module, proj_phase_system, proj_phase_correct
 
     !> Phases of an AMR block's stage (s_projection_apply): its star faces and pressure system, before the base grid's composite
     !! solve, and its correction, after
@@ -83,12 +83,16 @@ module m_projection
     type(int_bounds_info), dimension(3, 2) :: ghost_bounds
     $:GPU_DECLARE(create='[face_bounds, plane_bounds, ghost_bounds]')
 
-    !> AMR frames (s_projection_frame): the face velocities (u_face in 1:num_dims, u0_face after) and the stage pressure (1),
-    !! step-start pressure (2) and pressure rate (3) of the base grid (frame 0) and of each block; whether a frame's faces are seeded
-    integer                                     :: cur_frame = 0
-    type(int_bounds_info), dimension(3)         :: frame_box  !< the working frame's extents, ghosts included
-    real(wp), allocatable, dimension(:,:,:,:,:) :: frame_u, frame_p
-    logical, dimension(0:mga_max_blocks)        :: frame_ready = .false.
+    !> AMR frames (s_projection_frame), each sized as its grid: the face velocities (u_face in 1:num_dims, u0_face after) and the
+    !! stage pressure (1), step-start pressure (2) and pressure rate (3) of the base grid (frame 0) and of each block; whether a
+    !! frame's faces are seeded. regrid_u holds the new blocks' face velocities while a regrid replaces the frames
+    integer                                        :: cur_frame = 0
+    type(mg_amr_grid), dimension(0:mga_max_blocks) :: frame_u, frame_p
+    type(mg_amr_grid), dimension(mga_max_blocks)   :: regrid_u
+    logical, dimension(0:mga_max_blocks)           :: frame_ready = .false.
+    !> The blocks a regrid replaces: their count, the base cell under each one's first cell and its last cell index
+    integer                               :: old_blocks = 0
+    integer, dimension(3, mga_max_blocks) :: old_lo = 0, old_last = 0
     logical                                     :: block_frame = .false.  !< the working frame is an AMR block
     integer                                     :: frame_lo(3) = 0, frame_ratio = 1  !< its first cell's base cell; its ratio
     logical, dimension(3)                       :: seam_lo_base, seam_hi_base, has_pres_out_base
@@ -97,7 +101,7 @@ module m_projection
     integer, allocatable, dimension(:,:,:) :: edge_mask
     logical                                :: edge_mask_built = .false.
     $:GPU_DECLARE(create='[edge_mask]')
-    $:GPU_DECLARE(create='[frame_u, frame_p, block_frame, frame_lo, frame_ratio]')
+    $:GPU_DECLARE(create='[frame_u, frame_p, regrid_u, block_frame, frame_lo, frame_ratio]')
 
 contains
 
@@ -149,7 +153,6 @@ contains
         @:ALLOCATE(bc_face_x(0:n, 0:p, 1:2), bc_face_y(0:merge(m, 0, n > 0), 0:p, 1:2), bc_face_z(0:merge(m, 0, p > 0), &
                    & 0:merge(n, 0, p > 0), 1:2))
         faces_ready = .false.
-        frame_box = idwbuff
         call s_projection_set_bounds()
 
         well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_well_balanced
@@ -169,13 +172,9 @@ contains
             do i = 1, 3
                 seam_lo_base(i) = seam_lo(i); seam_hi_base(i) = seam_hi(i); has_pres_out_base(i) = has_pres_out(i)
             end do
-            @:ALLOCATE(frame_u(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
-                       & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, 1:2*num_dims, 0:mga_max_blocks))
-            @:ALLOCATE(frame_p(0:m_alloc, 0:n_alloc, 0:p_alloc, 1:3, 0:mga_max_blocks))
             @:ALLOCATE(edge_mask(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
                        & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
-            frame_u = 0._wp; frame_p = 0._wp
-            $:GPU_UPDATE(device='[frame_u, frame_p]')
+            call s_frame_storage(0, idwbuff%beg, idwbuff%end)
         end if
 
     end subroutine s_initialize_projection_module
@@ -208,43 +207,90 @@ contains
 
     end subroutine s_projection_set_bounds
 
+    !> Storage of frame f over cells lo to hi (ghosts included), zeroed and unseeded, unless it already has that extent
+    impure subroutine s_frame_storage(f, lo, hi)
+
+        integer, intent(in) :: f, lo(3), hi(3)
+
+        @:PROHIBIT(f > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
+        if (associated(frame_u(f)%v)) then
+            if (all(lbound(frame_u(f)%v) == [lo, 1]) .and. all(ubound(frame_u(f)%v) == [hi, 2*num_dims])) return
+            call s_frame_free(f)
+        end if
+        @:ALLOCATE(frame_u(f)%v(lo(1):hi(1), lo(2):hi(2), lo(3):hi(3), 1:2*num_dims))
+        @:ALLOCATE(frame_p(f)%v(0:max(hi(1) + lo(1), 0), 0:max(hi(2) + lo(2), 0), 0:max(hi(3) + lo(3), 0), 1:3))
+        @:ACC_SETUP_mg_amr_grid(frame_u(f), frame_p(f))
+        frame_u(f)%v = 0._wp
+        frame_p(f)%v = 0._wp
+        $:GPU_UPDATE(device='[frame_u(f)%v, frame_p(f)%v]')
+        frame_ready(f) = .false.
+
+    end subroutine s_frame_storage
+
+    !> Release frame f
+    impure subroutine s_frame_free(f)
+
+        integer, intent(in) :: f
+
+        if (associated(frame_u(f)%v)) then
+            @:DEALLOCATE(frame_u(f)%v, frame_p(f)%v)
+        end if
+        frame_ready(f) = .false.
+
+    end subroutine s_frame_free
+
     !> AMR: make frame f the projection's working state (0: the base grid; k: block k, whose grid the caller has swapped in). The
     !! arrays that outlive a call (the face velocities, the stage and step-start pressures and the pressure rate) are kept per
     !! frame. A block's edges are coarse-fine faces: coupled, as a rank seam is, to ghosts the composite solve fills
     impure subroutine s_projection_frame(f)
 
         integer, intent(in) :: f
-        integer             :: i, j, k, l, f_old, j0, j1, k0, k1, l0, l1
-        integer             :: lo(3), hi(3)
+        integer             :: i, j, k, l, f_old, j0, j1, k0, k1, l0, l1, mx, nx, px
 
         if (f == cur_frame) return
-        @:PROHIBIT(f > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
         f_old = cur_frame
-        ! Over the old frame's extents and the new one's, not the whole allocation
-        lo = min(frame_box%beg, idwbuff%beg)
-        hi = max(frame_box%end, idwbuff%end)
-        frame_box = idwbuff
-        j0 = lo(1); j1 = hi(1)
-        k0 = lo(2); k1 = hi(2)
-        l0 = lo(3); l1 = hi(3)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]', firstprivate='[f, f_old]')
+        call s_frame_storage(f, idwbuff%beg, idwbuff%end)
+
+        j0 = lbound(frame_u(f_old)%v, 1); j1 = ubound(frame_u(f_old)%v, 1)
+        k0 = lbound(frame_u(f_old)%v, 2); k1 = ubound(frame_u(f_old)%v, 2)
+        l0 = lbound(frame_u(f_old)%v, 3); l1 = ubound(frame_u(f_old)%v, 3)
+        mx = ubound(frame_p(f_old)%v, 1); nx = ubound(frame_p(f_old)%v, 2); px = ubound(frame_p(f_old)%v, 3)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]', firstprivate='[f_old, mx, nx, px]')
         do l = l0, l1
             do k = k0, k1
                 do j = j0, j1
                     $:GPU_LOOP(parallelism='[seq]')
                     do i = 1, num_dims
-                        frame_u(j, k, l, i, f_old) = u_face(j, k, l, i)
-                        frame_u(j, k, l, num_dims + i, f_old) = u0_face(j, k, l, i)
-                        u_face(j, k, l, i) = frame_u(j, k, l, i, f)
-                        u0_face(j, k, l, i) = frame_u(j, k, l, num_dims + i, f)
+                        frame_u(f_old)%v(j, k, l, i) = u_face(j, k, l, i)
+                        frame_u(f_old)%v(j, k, l, num_dims + i) = u0_face(j, k, l, i)
                     end do
-                    if (j >= 0 .and. k >= 0 .and. l >= 0 .and. j <= m_alloc .and. k <= n_alloc .and. l <= p_alloc) then
-                        frame_p(j, k, l, 1, f_old) = p_stage(j, k, l)
-                        frame_p(j, k, l, 2, f_old) = p_step0(j, k, l)
-                        frame_p(j, k, l, 3, f_old) = p_rate(j, k, l)
-                        p_stage(j, k, l) = frame_p(j, k, l, 1, f)
-                        p_step0(j, k, l) = frame_p(j, k, l, 2, f)
-                        p_rate(j, k, l) = frame_p(j, k, l, 3, f)
+                    if (j >= 0 .and. k >= 0 .and. l >= 0 .and. j <= mx .and. k <= nx .and. l <= px) then
+                        frame_p(f_old)%v(j, k, l, 1) = p_stage(j, k, l)
+                        frame_p(f_old)%v(j, k, l, 2) = p_step0(j, k, l)
+                        frame_p(f_old)%v(j, k, l, 3) = p_rate(j, k, l)
+                    end if
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+        j0 = idwbuff(1)%beg; j1 = idwbuff(1)%end
+        k0 = idwbuff(2)%beg; k1 = idwbuff(2)%end
+        l0 = idwbuff(3)%beg; l1 = idwbuff(3)%end
+        mx = m; nx = n; px = p
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]', firstprivate='[f, mx, nx, px]')
+        do l = l0, l1
+            do k = k0, k1
+                do j = j0, j1
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do i = 1, num_dims
+                        u_face(j, k, l, i) = frame_u(f)%v(j, k, l, i)
+                        u0_face(j, k, l, i) = frame_u(f)%v(j, k, l, num_dims + i)
+                    end do
+                    if (j >= 0 .and. k >= 0 .and. l >= 0 .and. j <= mx .and. k <= nx .and. l <= px) then
+                        p_stage(j, k, l) = frame_p(f)%v(j, k, l, 1)
+                        p_step0(j, k, l) = frame_p(f)%v(j, k, l, 2)
+                        p_rate(j, k, l) = frame_p(f)%v(j, k, l, 3)
                     end if
                 end do
             end do
@@ -318,6 +364,142 @@ contains
         end if
 
     end function f_edge_face
+
+    !> Before a regrid replaces the blocks: put the working state back in the base grid's frame and keep the blocks' layout
+    impure subroutine s_projection_regrid_begin()
+
+        integer :: g
+
+        call s_projection_frame(0)
+        old_blocks = amr_num_blocks
+        do g = 1, min(old_blocks, mga_max_blocks)
+            call s_block_layout(g, old_lo(:,g), old_last(:,g))
+        end do
+
+    end subroutine s_projection_regrid_begin
+
+    !> Block g's layout: the base cell under its first cell and its last cell index (0 in an inactive direction)
+    impure subroutine s_block_layout(g, lo, last)
+
+        integer, intent(in)  :: g
+        integer, intent(out) :: lo(3), last(3)
+
+        lo = 0
+        last = 0
+        lo(1:num_dims) = amr_region_lo_all(1:num_dims,g)
+        last(1:num_dims) = amr_ref_ratio*(amr_region_hi_all(1:num_dims,g) - lo(1:num_dims) + 1) - 1
+
+    end subroutine s_block_layout
+
+    !> After a regrid: seed the new blocks' face velocity, which transports their next stage. A fine face takes the base grid's
+    !! face velocity, constant across a base face and linear between two, so each fine cell keeps its base cell's divergence; a
+    !! face an old block held keeps that block's value. The composite solve's grids are rebuilt on their next use
+    impure subroutine s_projection_regrid_end()
+
+        integer  :: g, o, d, i, j, k, l, ratio, q, j0, j1, k0, k1, l0, l1
+        integer  :: lo(3), last(3), blo(3), bhi(3), idx(3), cell(3), sh(3), olast(3)
+        real(wp) :: frac, val
+        logical  :: seeded
+
+        ratio = amr_ref_ratio
+        edge_mask_built = .false.
+        call s_finalize_multigrid_amr()
+        @:PROHIBIT(amr_num_blocks > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
+        seeded = faces_ready  ! the base grid's; before the first stage every frame is seeded from the cell velocities instead
+        do g = 1, merge(amr_num_blocks, 0, seeded)
+            call s_block_layout(g, lo, last)
+            blo = merge(-buff_size, 0, [1, 2, 3] <= num_dims)
+            bhi = last - blo
+            @:ALLOCATE(regrid_u(g)%v(blo(1):bhi(1), blo(2):bhi(2), blo(3):bhi(3), 1:2*num_dims))
+            @:ACC_SETUP_mg_amr_grid(regrid_u(g))
+            regrid_u(g)%v = 0._wp
+            $:GPU_UPDATE(device='[regrid_u(g)%v]')
+            j0 = -1; j1 = last(1)
+            k0 = merge(-1, 0, num_dims > 1); k1 = last(2)
+            l0 = merge(-1, 0, num_dims > 2); l1 = last(3)
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[d, i, j, k, l, q, idx, cell, frac, val]', firstprivate='[g, ratio]', &
+                                & copyin='[lo]')
+            do l = l0, l1
+                do k = k0, k1
+                    do j = j0, j1
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do d = 1, num_dims
+                            idx = [j, k, l]
+                            idx(d) = 0
+                            if (idx(1) >= 0 .and. idx(2) >= 0 .and. idx(3) >= 0) then
+                                idx = [j, k, l]
+                                cell = lo
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do i = 1, num_dims
+                                    cell(i) = lo(i) + idx(i)/ratio
+                                end do
+                                q = idx(d) + 1
+                                cell(d) = lo(d) - 1 + q/ratio
+                                frac = real(mod(q, ratio), wp)/real(ratio, wp)
+                                val = u_face(cell(1), cell(2), cell(3), d)
+                                cell(d) = cell(d) + 1
+                                if (frac > 0._wp) val = (1._wp - frac)*val + frac*u_face(cell(1), cell(2), cell(3), d)
+                                regrid_u(g)%v(j, k, l, d) = val
+                            end if
+                        end do
+                    end do
+                end do
+            end do
+            $:END_GPU_PARALLEL_LOOP()
+            do o = 1, min(old_blocks, mga_max_blocks)
+                if (.not. associated(frame_u(o)%v)) cycle
+                if (.not. frame_ready(o)) cycle
+                sh = ratio*(lo - old_lo(:,o))
+                olast = old_last(:,o)
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[d, j, k, l, idx]', firstprivate='[g, o]', copyin='[sh, olast]')
+                do l = l0, l1
+                    do k = k0, k1
+                        do j = j0, j1
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do d = 1, num_dims
+                                ! The same face in the old block, if it has it: its own cells' faces, low edge included
+                                idx = [j + sh(1), k + sh(2), l + sh(3)]
+                                if (idx(d) >= -1 .and. idx(d) <= olast(d)) then
+                                    idx(d) = 0
+                                    if (idx(1) >= 0 .and. idx(2) >= 0 .and. idx(3) >= 0 .and. idx(1) <= olast(1) &
+                                        & .and. idx(2) <= olast(2) .and. idx(3) <= olast(3)) then
+                                        idx = [j + sh(1), k + sh(2), l + sh(3)]
+                                        regrid_u(g)%v(j, k, l, d) = frame_u(o)%v(idx(1), idx(2), idx(3), d)
+                                    end if
+                                end if
+                            end do
+                        end do
+                    end do
+                end do
+                $:END_GPU_PARALLEL_LOOP()
+            end do
+        end do
+
+        do g = 1, mga_max_blocks
+            call s_frame_free(g)
+        end do
+        do g = 1, merge(amr_num_blocks, 0, seeded)
+            call s_frame_storage(g, lbound(regrid_u(g)%v), ubound(regrid_u(g)%v))
+            j0 = lbound(regrid_u(g)%v, 1); j1 = ubound(regrid_u(g)%v, 1)
+            k0 = lbound(regrid_u(g)%v, 2); k1 = ubound(regrid_u(g)%v, 2)
+            l0 = lbound(regrid_u(g)%v, 3); l1 = ubound(regrid_u(g)%v, 3)
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[d, j, k, l]', firstprivate='[g]')
+            do l = l0, l1
+                do k = k0, k1
+                    do j = j0, j1
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do d = 1, num_dims
+                            frame_u(g)%v(j, k, l, d) = regrid_u(g)%v(j, k, l, d)
+                        end do
+                    end do
+                end do
+            end do
+            $:END_GPU_PARALLEL_LOOP()
+            @:DEALLOCATE(regrid_u(g)%v)
+            frame_ready(g) = .true.
+        end do
+
+    end subroutine s_projection_regrid_end
 
     !> The blocks' ghost shifts for the composite solve, from the ghost densities the blocks left in slot mga_h. A ghost's pressure
     !! is the base pressure interpolated to it (m_multigrid_amr) plus, per direction, the body force over its offset off (in base
@@ -414,7 +596,7 @@ contains
                                         do a = 0, r1
                                             fi = [ratio*(j - lo(1)) + a, ratio*(k - lo(2)) + b, ratio*(l - lo(3)) + c]
                                             fi(d) = fine_face
-                                            total = total + frame_u(fi(1), fi(2), fi(3), d, g)
+                                            total = total + frame_u(g)%v(fi(1), fi(2), fi(3), d)
                                         end do
                                     end do
                                 end do
@@ -1740,13 +1922,18 @@ contains
     !> Deallocates the projection's arrays and the multigrid
     impure subroutine s_finalize_projection_module()
 
+        integer :: i
+
         $:GPU_EXIT_DATA(detach='[p_solved_sf(1)%sf]')
         $:GPU_EXIT_DATA(detach='[solid_sf(1)%sf]')
         @:DEALLOCATE(solid)
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_diag, p_sys_rhs, p_guess)
         @:DEALLOCATE(cond_x, cond_y, cond_z, p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
         if (amr) then
-            @:DEALLOCATE(frame_u, frame_p, edge_mask)
+            @:DEALLOCATE(edge_mask)
+            do i = 0, mga_max_blocks
+                call s_frame_free(i)
+            end do
             call s_finalize_multigrid_amr()
         end if
         call s_finalize_multigrid_module()

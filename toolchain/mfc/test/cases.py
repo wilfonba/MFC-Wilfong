@@ -745,6 +745,10 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         # A region wider than amr_max_grid_size is tiled into blocks that touch, which the solve couples cell to cell
         tiles = {1: {"amr_block_beg(1)": 25, "amr_block_end(1)": 174}, 2: {"amr_max_grid_size": 16}, 3: {"amr_max_grid_size": 6}}[len(dimInfo[0])]
         cases.append(define_case_d(stack, ["AMR", "Tiled blocks", "Gravity"], {**gravity, **amr_blk, **tiles}))
+        # Blocks that follow the flow: a regrid carries the face velocity to the new blocks
+        regrid = {"amr_regrid_int": 5, "amr_tag_eps": 1.0e-2, "amr_buf": 2}
+        cases.append(define_case_d(stack, ["AMR", "dynamic regrid"], {**amr_blk, **regrid}))
+        cases.append(define_case_d(stack, ["AMR", "dynamic regrid", "Gravity"], {**gravity, **amr_blk, **regrid}))
         if len(dimInfo[0]) == 2:
             # Well-balanced surface tension acts on the projection's faces, so AMR refluxes no capillary momentum flux for it
             cases.append(define_case_d(stack, ["AMR", "Tiled blocks", "capillary=T", "surface_tension_model=2"], {**amr_blk, **tiles, **capillary, "surface_tension_model": 2}))

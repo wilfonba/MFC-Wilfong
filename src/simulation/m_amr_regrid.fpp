@@ -31,6 +31,7 @@ module m_amr_regrid
         & s_amr_setup_ib, s_amr_l1_fill_exchange, s_amr_l1_fill_consume, s_amr_parent_fill_exchange, s_amr_parent_fill_consume, &
         & s_amr_fill_wave_done, amr_fw_dev, amr_nest_seam, s_amr_refresh_lists
     use m_amr_stage, only: s_amr_fill_levels, s_amr_acoustic_rows
+    use m_projection, only: s_projection_regrid_begin, s_projection_regrid_end
 
     implicit none
 
@@ -286,8 +287,10 @@ contains
         call s_amr_regrid_boxes_unchanged(boxes, nboxes, box_level, same)
         call s_phase_toc(PH_RG_CLUS)
         if (same) return  ! identical box set and levels: keep the live slots
+        if (proj_method) call s_projection_regrid_begin()
         call s_amr_regrid_stash_migrate(boxes, nboxes, box_level, old_np, old_ilo, old_ext, old_level, old_owns)
         call s_amr_regrid_rebuild_slots(q_cons_base, boxes, nboxes, old_np, old_ilo, old_ext, old_level)
+        if (proj_method) call s_projection_regrid_end()
         if (acoustic_source) call s_amr_acoustic_rows()
 
     end subroutine s_amr_regrid

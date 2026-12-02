@@ -23,7 +23,7 @@ module m_multigrid_amr
     private; public :: s_mga_set_grid, s_mga_solve, s_mga_block_cells, s_finalize_multigrid_amr, mga_grid, mga_x, mga_h, mga_flux, mga_own, mga_lo, &
         & mga_last, mga_max_blocks
 
-    integer, parameter :: mga_max_blocks = 8
+    integer, parameter :: mga_max_blocks = 256
     !> Slots of a grid's vectors: the diagonal, the face conductances (v_cond + d; cell j holds the face to j + 1, from j = -1),
     !! the cell weight (0 under a block), the right-hand side, the blocks' ghost shift, the solution, the BiCGStab vectors, and on
     !! the base grid the blocks' edge fluxes (mga_flux + d, indexed as the conductances) and the block over each cell (mga_own)
@@ -643,6 +643,7 @@ contains
 
     end function f_mga_dot
 
+    !> Release every grid; the next s_mga_set_grid of each rebuilds it (also after a regrid)
     impure subroutine s_finalize_multigrid_amr()
 
         integer :: g
@@ -652,6 +653,7 @@ contains
                 @:DEALLOCATE(mga_grid(g)%v)
             end if
         end do
+        mga_last = -1
 
     end subroutine s_finalize_multigrid_amr
 

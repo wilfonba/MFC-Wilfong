@@ -2181,7 +2181,6 @@ class CaseValidator:
             # One composite pressure system over the base grid and its blocks, solved every stage
             self.prohibit(self.get("amr_subcycle", "F") == "T", "proj_method with amr does not support amr_subcycle")
             self.prohibit((self.get("amr_max_level") or 1) > 1, "proj_method with amr supports one refined level (amr_max_level = 1)")
-            self.prohibit((self.get("amr_regrid_int") or 0) > 0, "proj_method with amr supports static blocks only (amr_regrid_int = 0)")
             for flag in ["ib", "chemistry", "diff_sts"]:
                 self.prohibit(self.get(flag, "F") == "T", f"proj_method with amr does not support {flag} = T")
             self.prohibit(self.get("model_eqns") == 3, "proj_method with amr requires model_eqns = 2")
