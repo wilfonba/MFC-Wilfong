@@ -280,7 +280,7 @@ contains
     impure subroutine s_mga_restrict(g, iv)
 
         integer, intent(in) :: g, iv
-        integer             :: j, k, l, a, b, c, ratio, kids
+        integer             :: j, k, l, a, b, c, ratio, kids, j0, j1, k0, k1, l0, l1, r1, r2, r3
         integer             :: lo(3), hi(3), rr(3)
         real(wp)            :: total
 
@@ -288,17 +288,22 @@ contains
         kids = ratio**num_dims
         call s_mga_block_cells(g, lo, hi)
         rr = merge(ratio - 1, 0, [1, 2, 3] <= num_dims)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, total]', firstprivate='[ratio, kids, lo, rr]')
-        do l = lo(3), hi(3)
-            do k = lo(2), hi(2)
-                do j = lo(1), hi(1)
+        j0 = lo(1); j1 = hi(1)
+        k0 = lo(2); k1 = hi(2)
+        l0 = lo(3); l1 = hi(3)
+        r1 = rr(1); r2 = rr(2); r3 = rr(3)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, total]', firstprivate='[ratio, kids]', &
+                            & copyin='[lo]')
+        do l = l0, l1
+            do k = k0, k1
+                do j = j0, j1
                     total = 0._wp
                     $:GPU_LOOP(parallelism='[seq]')
-                    do c = 0, rr(3)
+                    do c = 0, r3
                         $:GPU_LOOP(parallelism='[seq]')
-                        do b = 0, rr(2)
+                        do b = 0, r2
                             $:GPU_LOOP(parallelism='[seq]')
-                            do a = 0, rr(1)
+                            do a = 0, r1
                                 total = total + mga_grid(g)%v(ratio*(j - lo(1)) + a, ratio*(k - lo(2)) + b, &
                                                               & ratio*(l - lo(3)) + c, iv)
                             end do
@@ -331,8 +336,8 @@ contains
         gy = merge(1, 0, ny > 0)
         gz = merge(1, 0, nz > 0)
         shift = merge(1._wp, 0._wp, affine)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, idx, off, val, val_c, side]', firstprivate='[ratio, lo, &
-                            & shift]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, idx, off, val, val_c, side]', firstprivate='[ratio, shift]', &
+                            & copyin='[lo]')
         do l = -gz, nz + gz
             do k = -gy, ny + gy
                 do j = -1, nx + 1
@@ -366,7 +371,7 @@ contains
     impure subroutine s_mga_edge_flux(iv)
 
         integer, intent(in) :: iv
-        integer             :: g, d, side, j, k, l, a, b, c, ratio, fine_face
+        integer             :: g, d, side, j, k, l, a, b, c, ratio, fine_face, j0, j1, k0, k1, l0, l1, r1, r2, r3
         integer             :: lo(3), hi(3), flo(3), fhi(3), rr(3), fi(3)
         real(wp)            :: total
 
@@ -382,18 +387,22 @@ contains
                     flo(d) = merge(lo(d) - 1, hi(d), side == 1)
                     fhi(d) = flo(d)
                     fine_face = merge(-1, mga_last(d, g), side == 1)
-                    $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, fi, total]', firstprivate='[ratio, lo, rr, &
-                                        & fine_face, d]')
-                    do l = flo(3), fhi(3)
-                        do k = flo(2), fhi(2)
-                            do j = flo(1), fhi(1)
+                    j0 = flo(1); j1 = fhi(1)
+                    k0 = flo(2); k1 = fhi(2)
+                    l0 = flo(3); l1 = fhi(3)
+                    r1 = rr(1); r2 = rr(2); r3 = rr(3)
+                    $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, fi, total]', firstprivate='[ratio, fine_face, &
+                                        & d]', copyin='[lo]')
+                    do l = l0, l1
+                        do k = k0, k1
+                            do j = j0, j1
                                 total = 0._wp
                                 $:GPU_LOOP(parallelism='[seq]')
-                                do c = 0, rr(3)
+                                do c = 0, r3
                                     $:GPU_LOOP(parallelism='[seq]')
-                                    do b = 0, rr(2)
+                                    do b = 0, r2
                                         $:GPU_LOOP(parallelism='[seq]')
-                                        do a = 0, rr(1)
+                                        do a = 0, r1
                                             fi = [ratio*(j - lo(1)) + a, ratio*(k - lo(2)) + b, ratio*(l - lo(3)) + c]
                                             fi(d) = fine_face
                                             total = total + mga_grid(g)%v(fi(1), fi(2), fi(3), &
@@ -420,7 +429,7 @@ contains
     impure subroutine s_mga_precond(ir, iz)
 
         integer, intent(in) :: ir, iz
-        integer             :: g, i, j, k, l, a, b, c, ratio
+        integer             :: g, i, j, k, l, a, b, c, ratio, nx, ny, nz, j0, j1, k0, k1, l0, l1, r1, r2, r3
         integer             :: lo(3), hi(3), rr(3)
         real(wp)            :: diag, nb_sum, total
 
@@ -435,10 +444,13 @@ contains
         end do
         call s_mga_edge_flux(iz)
 
+        nx = mga_last(1, 0)
+        ny = mga_last(2, 0)
+        nz = mga_last(3, 0)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
-        do l = 0, mga_last(3, 0)
-            do k = 0, mga_last(2, 0)
-                do j = 0, mga_last(1, 0)
+        do l = 0, nz
+            do k = 0, ny
+                do j = 0, nx
                     mg_lev(1)%rhs(j, k, l) = mga_grid(0)%v(j, k, l, ir) - f_edge_div(j, k, l)
                 end do
             end do
@@ -446,17 +458,22 @@ contains
         $:END_GPU_PARALLEL_LOOP()
         do g = 1, num_blocks
             call s_mga_block_cells(g, lo, hi)
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, diag, nb_sum, total]', firstprivate='[ratio, lo, rr]')
-            do l = lo(3), hi(3)
-                do k = lo(2), hi(2)
-                    do j = lo(1), hi(1)
+            j0 = lo(1); j1 = hi(1)
+            k0 = lo(2); k1 = hi(2)
+            l0 = lo(3); l1 = hi(3)
+            r1 = rr(1); r2 = rr(2); r3 = rr(3)
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, diag, nb_sum, total]', firstprivate='[ratio]', &
+                                & copyin='[lo]')
+            do l = l0, l1
+                do k = k0, k1
+                    do j = j0, j1
                         total = 0._wp
                         $:GPU_LOOP(parallelism='[seq]')
-                        do c = ratio*(l - lo(3)), ratio*(l - lo(3)) + rr(3)
+                        do c = ratio*(l - l0), ratio*(l - l0) + r3
                             $:GPU_LOOP(parallelism='[seq]')
-                            do b = ratio*(k - lo(2)), ratio*(k - lo(2)) + rr(2)
+                            do b = ratio*(k - k0), ratio*(k - k0) + r2
                                 $:GPU_LOOP(parallelism='[seq]')
-                                do a = ratio*(j - lo(1)), ratio*(j - lo(1)) + rr(1)
+                                do a = ratio*(j - j0), ratio*(j - j0) + r1
                                     call s_mga_row(g, iz, a, b, c, diag, nb_sum)
                                     total = total + mga_grid(g)%v(a, b, c, ir) - (diag*mga_grid(g)%v(a, b, c, iz) - nb_sum)
                                 end do
@@ -472,10 +489,13 @@ contains
         call s_mg_zero(1, mg_lev(1)%corr)
         call s_mg_cycle(1)
 
+        nx = mga_last(1, 0)
+        ny = mga_last(2, 0)
+        nz = mga_last(3, 0)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
-        do l = 0, mga_last(3, 0)
-            do k = 0, mga_last(2, 0)
-                do j = 0, mga_last(1, 0)
+        do l = 0, nz
+            do k = 0, ny
+                do j = 0, nx
                     mga_grid(0)%v(j, k, l, iz) = mg_lev(1)%corr(j, k, l)
                 end do
             end do
@@ -483,10 +503,13 @@ contains
         $:END_GPU_PARALLEL_LOOP()
         do g = 1, num_blocks
             lo = mga_lo(:,g)
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', firstprivate='[ratio, lo]')
-            do l = 0, mga_last(3, g)
-                do k = 0, mga_last(2, g)
-                    do j = 0, mga_last(1, g)
+            nx = mga_last(1, g)
+            ny = mga_last(2, g)
+            nz = mga_last(3, g)
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', firstprivate='[ratio]', copyin='[lo]')
+            do l = 0, nz
+                do k = 0, ny
+                    do j = 0, nx
                         mga_grid(g)%v(j, k, l, iz) = mga_grid(g)%v(j, k, l, iz) + mga_grid(0)%v(lo(1) + j/ratio, &
                                  & lo(2) + k/ratio, lo(3) + l/ratio, iz)
                     end do
@@ -506,13 +529,16 @@ contains
     impure subroutine s_mga_smooth(g, ir, iz, color)
 
         integer, intent(in) :: g, ir, iz, color
-        integer             :: j, k, l
+        integer             :: j, k, l, nx, ny, nz
         real(wp)            :: diag, nb_sum
 
+        nx = mga_last(1, g)
+        ny = mga_last(2, g)
+        nz = mga_last(3, g)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, diag, nb_sum]')
-        do l = 0, mga_last(3, g)
-            do k = 0, mga_last(2, g)
-                do j = 0, mga_last(1, g)
+        do l = 0, nz
+            do k = 0, ny
+                do j = 0, nx
                     if (mod(j + k + l, 2) == color) then
                         call s_mga_row(g, iz, j, k, l, diag, nb_sum)
                         mga_grid(g)%v(j, k, l, iz) = (mga_grid(g)%v(j, k, l, ir) + nb_sum)/diag
@@ -528,14 +554,17 @@ contains
     impure subroutine s_mga_zero(g, iv)
 
         integer, intent(in) :: g, iv
-        integer             :: j, k, l, gy, gz
+        integer             :: j, k, l, gy, gz, nx, ny, nz
 
         gy = merge(1, 0, mga_last(2, g) > 0)
         gz = merge(1, 0, mga_last(3, g) > 0)
+        nx = mga_last(1, g)
+        ny = mga_last(2, g)
+        nz = mga_last(3, g)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
-        do l = -gz, mga_last(3, g) + gz
-            do k = -gy, mga_last(2, g) + gy
-                do j = -1, mga_last(1, g) + 1
+        do l = -gz, nz + gz
+            do k = -gy, ny + gy
+                do j = -1, nx + 1
                     mga_grid(g)%v(j, k, l, iv) = 0._wp
                 end do
             end do
@@ -549,13 +578,16 @@ contains
 
         integer, intent(in)  :: io, ia, ib
         real(wp), intent(in) :: a, b
-        integer              :: g, j, k, l
+        integer              :: g, j, k, l, nx, ny, nz
 
         do g = 0, num_blocks
+            nx = mga_last(1, g)
+            ny = mga_last(2, g)
+            nz = mga_last(3, g)
             $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
-            do l = 0, mga_last(3, g)
-                do k = 0, mga_last(2, g)
-                    do j = 0, mga_last(1, g)
+            do l = 0, nz
+                do k = 0, ny
+                    do j = 0, nx
                         mga_grid(g)%v(j, k, l, io) = a*mga_grid(g)%v(j, k, l, ia) + b*mga_grid(g)%v(j, k, l, ib)
                     end do
                 end do
@@ -570,15 +602,18 @@ contains
 
         integer, intent(in) :: ia, ib
         real(wp)            :: res, loc
-        integer             :: g, j, k, l
+        integer             :: g, j, k, l, nx, ny, nz
 
         res = 0._wp
         do g = 0, num_blocks
             loc = 0._wp
+            nx = mga_last(1, g)
+            ny = mga_last(2, g)
+            nz = mga_last(3, g)
             $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', reduction='[[loc]]', reductionOp='[+]')
-            do l = 0, mga_last(3, g)
-                do k = 0, mga_last(2, g)
-                    do j = 0, mga_last(1, g)
+            do l = 0, nz
+                do k = 0, ny
+                    do j = 0, nx
                         loc = loc + mga_grid(g)%v(j, k, l, ia)*mga_grid(g)%v(j, k, l, ib)
                     end do
                 end do

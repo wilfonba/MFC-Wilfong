@@ -735,6 +735,14 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             cases.append(define_case_d(stack, ["model_eqns=3", "Viscous", "Gravity", "Conduction", "capillary=T", "int_comp=2", "cfl_adap_dt=T"], {**six, **physics}))
             boundaries = {**inflow, **capillary, **SHARP_IC, "surface_tension_model": 2}
             cases.append(define_case_d(stack, ["model_eqns=3", "Dirichlet inflow", "capillary=T", "surface_tension_model=2", "2 MPI Ranks"], {**six, **boundaries}, ppn=2))
+        # A static block under the composite pressure solve; with gravity its edges carry the hydrostatic balance too. One block:
+        # a region wider than amr_max_grid_size is tiled into blocks that touch, which the solve does not couple yet
+        amr_box = {1: {1: (118, 181)}, 2: {1: (6, 30), 2: (6, 25)}, 3: {1: (6, 17), 2: (6, 17), 3: (6, 17)}}[len(dimInfo[0])]
+        amr_blk = {"amr": "T", "amr_regrid_int": 0, "amr_max_grid_size": 16 if len(dimInfo[0]) == 3 else 64, **{f"amr_block_{e}({d})": v[i] for d, v in amr_box.items() for i, e in enumerate(("beg", "end"))}}
+        cases.append(define_case_d(stack, "AMR", amr_blk))
+        cases.append(define_case_d(stack, ["AMR", "Gravity"], {**gravity, **amr_blk}))
+        if len(dimInfo[0]) == 2:
+            cases.append(define_case_d(stack, ["AMR", "amr_ref_ratio=4"], {**amr_blk, "amr_ref_ratio": 4, "amr_block_end(1)": 17, "amr_block_end(2)": 15}))
         stack.pop()
 
     def alter_igr(amr_variant=False):

@@ -86,6 +86,7 @@ module m_projection
     !> AMR frames (s_projection_frame): the face velocities (u_face in 1:num_dims, u0_face after) and the stage pressure (1),
     !! step-start pressure (2) and pressure rate (3) of the base grid (frame 0) and of each block; whether a frame's faces are seeded
     integer                                     :: cur_frame = 0
+    type(int_bounds_info), dimension(3)         :: frame_box  !< the working frame's extents, ghosts included
     real(wp), allocatable, dimension(:,:,:,:,:) :: frame_u, frame_p
     logical, dimension(0:mga_max_blocks)        :: frame_ready = .false.
     logical                                     :: block_frame = .false.  !< the working frame is an AMR block
@@ -147,6 +148,7 @@ contains
         @:ALLOCATE(bc_face_x(0:n, 0:p, 1:2), bc_face_y(0:merge(m, 0, n > 0), 0:p, 1:2), bc_face_z(0:merge(m, 0, p > 0), &
                    & 0:merge(n, 0, p > 0), 1:2))
         faces_ready = .false.
+        frame_box = idwbuff
         call s_projection_set_bounds()
 
         well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_well_balanced
@@ -211,15 +213,23 @@ contains
     impure subroutine s_projection_frame(f)
 
         integer, intent(in) :: f
-        integer             :: i, j, k, l, f_old
+        integer             :: i, j, k, l, f_old, j0, j1, k0, k1, l0, l1
+        integer             :: lo(3), hi(3)
 
         if (f == cur_frame) return
         @:PROHIBIT(f > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
         f_old = cur_frame
+        ! Over the old frame's extents and the new one's, not the whole allocation
+        lo = min(frame_box%beg, idwbuff%beg)
+        hi = max(frame_box%end, idwbuff%end)
+        frame_box = idwbuff
+        j0 = lo(1); j1 = hi(1)
+        k0 = lo(2); k1 = hi(2)
+        l0 = lo(3); l1 = hi(3)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]', firstprivate='[f, f_old]')
-        do l = idwbuff_alloc(3)%beg, idwbuff_alloc(3)%end
-            do k = idwbuff_alloc(2)%beg, idwbuff_alloc(2)%end
-                do j = idwbuff_alloc(1)%beg, idwbuff_alloc(1)%end
+        do l = l0, l1
+            do k = k0, k1
+                do j = j0, j1
                     $:GPU_LOOP(parallelism='[seq]')
                     do i = 1, num_dims
                         frame_u(j, k, l, i, f_old) = u_face(j, k, l, i)
@@ -316,8 +326,8 @@ contains
             nz = mga_last(3, g)
             gy = merge(1, 0, ny > 0)
             gz = merge(1, 0, nz > 0)
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, nbr, idx, off, width, shift]', firstprivate='[ratio, &
-                                & lo]', copyin='[accel]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, nbr, idx, off, width, shift]', firstprivate='[ratio]', &
+                                & copyin='[accel, lo]')
             do l = -gz, nz + gz
                 do k = -gy, ny + gy
                     do j = -1, nx + 1
@@ -355,7 +365,7 @@ contains
     subroutine s_sync_edge_faces(tau)
 
         real(wp), intent(in) :: tau
-        integer              :: g, d, side, j, k, l, a, b, c, ratio, fine_face, kids
+        integer              :: g, d, side, j, k, l, a, b, c, ratio, fine_face, kids, j0, j1, k0, k1, l0, l1, r1, r2, r3
         integer              :: lo(3), hi(3), flo(3), fhi(3), rr(3), fi(3)
         real(wp)             :: total, area
 
@@ -372,18 +382,22 @@ contains
                     flo(d) = merge(lo(d) - 1, hi(d), side == 1)
                     fhi(d) = flo(d)
                     fine_face = merge(-1, mga_last(d, g), side == 1)
+                    j0 = flo(1); j1 = fhi(1)
+                    k0 = flo(2); k1 = fhi(2)
+                    l0 = flo(3); l1 = fhi(3)
+                    r1 = rr(1); r2 = rr(2); r3 = rr(3)
                     $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, fi, total, area]', firstprivate='[ratio, kids, &
-                                        & lo, rr, fine_face, d, g, tau]')
-                    do l = flo(3), fhi(3)
-                        do k = flo(2), fhi(2)
-                            do j = flo(1), fhi(1)
+                                        & fine_face, d, g, tau]', copyin='[lo]')
+                    do l = l0, l1
+                        do k = k0, k1
+                            do j = j0, j1
                                 total = 0._wp
                                 $:GPU_LOOP(parallelism='[seq]')
-                                do c = 0, rr(3)
+                                do c = 0, r3
                                     $:GPU_LOOP(parallelism='[seq]')
-                                    do b = 0, rr(2)
+                                    do b = 0, r2
                                         $:GPU_LOOP(parallelism='[seq]')
-                                        do a = 0, rr(1)
+                                        do a = 0, r1
                                             fi = [ratio*(j - lo(1)) + a, ratio*(k - lo(2)) + b, ratio*(l - lo(3)) + c]
                                             fi(d) = fine_face
                                             total = total + frame_u(fi(1), fi(2), fi(3), d, g)
