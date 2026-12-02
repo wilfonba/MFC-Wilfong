@@ -20,7 +20,8 @@ module m_multigrid
 
     implicit none
 
-    private; public :: s_initialize_multigrid_module, s_mg_set_operator, s_mg_solve, s_finalize_multigrid_module
+    private; public :: s_initialize_multigrid_module, s_mg_set_operator, s_mg_solve, s_mg_cycle, s_mg_zero, &
+        & s_finalize_multigrid_module
 
     !> PCG residual, preconditioned residual and operator image
     real(wp), allocatable, dimension(:,:,:) :: pcg_res, pcg_prec, pcg_Ad
@@ -59,8 +60,8 @@ contains
     !! proj_max_iters iterations. Returns the iterations taken and the final residual relative to the initial one (0 for none)
     impure subroutine s_mg_solve(b, x, iters, res)
 
-        real(wp), dimension(0:m,0:n,0:p), intent(in)    :: b
-        real(wp), dimension(0:m,0:n,0:p), intent(inout) :: x
+        real(wp), dimension(0:,0:,0:), intent(in)    :: b
+        real(wp), dimension(0:,0:,0:), intent(inout) :: x
         integer, intent(out)                            :: iters
         real(wp), intent(out)                           :: res
         real(wp)                                        :: bnorm, rnorm, rtol, rz, rz_new, zq, dq, alpha, beta, r0
@@ -143,7 +144,7 @@ contains
     !> Search direction (interior) = v
     subroutine s_set_dir(v)
 
-        real(wp), dimension(0:m,0:n,0:p), intent(in) :: v
+        real(wp), dimension(0:,0:,0:), intent(in) :: v
         integer                                      :: j, k, l
 
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
@@ -213,7 +214,7 @@ contains
     !> Global inner product over the interior
     impure function f_dot(a, b) result(res)
 
-        real(wp), dimension(0:m,0:n,0:p), intent(in) :: a, b
+        real(wp), dimension(0:,0:,0:), intent(in) :: a, b
         real(wp)                                     :: res, loc
         integer                                      :: j, k, l
 
@@ -236,7 +237,7 @@ contains
     !> Global inner product of the search direction with a vector
     impure function f_dot_dir(a) result(res)
 
-        real(wp), dimension(0:m,0:n,0:p), intent(in) :: a
+        real(wp), dimension(0:,0:,0:), intent(in) :: a
         real(wp)                                     :: res, loc
         integer                                      :: j, k, l
 
@@ -300,10 +301,10 @@ contains
     !! to its ghost) and build the Galerkin hierarchy: a coarse cell sums its children's diagonals, a coarse face its fine faces
     impure subroutine s_mg_set_operator(d, cx, cy, cz)
 
-        real(wp), dimension(0:m,0:n,0:p), intent(in)  :: d
-        real(wp), dimension(-1:m,0:n,0:p), intent(in) :: cx
-        real(wp), dimension(0:m,-1:n,0:p), intent(in) :: cy
-        real(wp), dimension(0:m,0:n,-1:p), intent(in) :: cz
+        real(wp), dimension(0:,0:,0:), intent(in)  :: d
+        real(wp), dimension(-1:,0:,0:), intent(in) :: cx
+        real(wp), dimension(0:,-1:,0:), intent(in) :: cy
+        real(wp), dimension(0:,0:,-1:), intent(in) :: cz
         integer                                       :: lv, nx, ny, nz, nx_c, ny_c, nz_c, j, k, l, a, b, c
         integer                                       :: gx, gy, gz, j_f, k_f, l_f, j_lo, j_hi, k_lo, k_hi, l_lo, l_hi
         real(wp)                                      :: sum_diag, sum_cond_x, sum_cond_y, sum_cond_z

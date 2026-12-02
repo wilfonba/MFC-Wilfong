@@ -193,6 +193,20 @@ end block
 #endif
 #:enddef
 
+! Cray-specific GPU pointer setup for the composite (AMR) pressure solve's grids
+#:def ACC_SETUP_mg_amr_grid(*args)
+#ifdef _CRAYFTN
+    block
+        @:LOG({'@:ACC_SETUP_mg_amr_grid(${', '.join(args)}$)'})
+
+        #:for arg in args
+            $:GPU_ENTER_DATA(copyin=('[' + arg + ']'))
+            $:GPU_ENTER_DATA(copyin=('[' + arg + '%v]'))
+        #:endfor
+    end block
+#endif
+#:enddef
+
 ! Whether stress index idx is a shear component. Spelled out because NVHPC 26.9 at -O2 vectorizes any(idx == shear_indices)
 ! inside a loop to always true, which doubled the normal-stress elastic energy.
 #:def IS_SHEAR(idx)

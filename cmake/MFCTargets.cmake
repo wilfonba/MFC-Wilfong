@@ -76,7 +76,8 @@ exit 0
         #                          stores, and PCG diverges.
         #   m_multigrid_exchange   likewise: inlining drops the receive offsets
         #                          of its message layout, and MPI truncates.
-        foreach(_no_inline_file m_start_up m_cbc m_pressure_relaxation m_multigrid m_multigrid_exchange)
+        #   m_multigrid_amr        same kernel structure as m_multigrid.
+        foreach(_no_inline_file m_start_up m_cbc m_pressure_relaxation m_multigrid m_multigrid_exchange m_multigrid_amr)
             set_source_files_properties(
                 "${CMAKE_BINARY_DIR}/fypp/${ARGS_TARGET}/${_no_inline_file}.fpp.f90"
                 TARGET_DIRECTORY ${ARGS_TARGET}

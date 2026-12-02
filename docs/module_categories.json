@@ -22,7 +22,8 @@
             "m_multigrid",
             "m_multigrid_levels",
             "m_multigrid_exchange",
-            "m_multigrid_bottom"
+            "m_multigrid_bottom",
+            "m_multigrid_amr"
         ]
     },
     {

@@ -501,6 +501,7 @@ AMR_VETTED_FLAGS = (
     "relativity",
     "viscous",
     "polytropic",
+    "proj_method",
     "qbmm",
     "polydisperse",
     "adv_n",
@@ -511,7 +512,7 @@ AMR_VETTED_FLAGS = (
 )
 
 # Vetted switches no AMR test sets true yet. A lint keeps this list exact, so it can only shrink: add an AMR test, drop the entry.
-AMR_UNTESTED_FLAGS = ("cfl_dt",)
+AMR_UNTESTED_FLAGS = ("cfl_dt", "proj_method")
 
 
 def amr_unvetted_flags(params: Dict[str, Any], logical_names: Set[str]) -> List[str]:
@@ -2176,6 +2177,14 @@ class CaseValidator:
             "proj_method with cfl_adap_dt/cfl_const_dt needs proj_max_acfl > 0 or a body force to bound dt for fluid at rest",
         )
         self.prohibit(self.get("cyl_coord", "F") == "T", "proj_method does not support cylindrical coordinates")
+        if self.get("amr", "F") == "T":
+            # One composite pressure system over the base grid and its blocks, solved every stage
+            self.prohibit(self.get("amr_subcycle", "F") == "T", "proj_method with amr does not support amr_subcycle")
+            self.prohibit((self.get("amr_max_level") or 1) > 1, "proj_method with amr supports one refined level (amr_max_level = 1)")
+            self.prohibit((self.get("amr_regrid_int") or 0) > 0, "proj_method with amr supports static blocks only (amr_regrid_int = 0)")
+            for flag in ["ib", "chemistry", "diff_sts"]:
+                self.prohibit(self.get(flag, "F") == "T", f"proj_method with amr does not support {flag} = T")
+            self.prohibit(self.get("model_eqns") == 3, "proj_method with amr requires model_eqns = 2")
         self.prohibit((self.get("low_Mach") or 0) != 0, "low_Mach corrects the HLLC Riemann solver, which proj_method does not use")
         for flag in [
             "igr",
@@ -2496,7 +2505,8 @@ class CaseValidator:
         self.prohibit(model_eqns not in (2, 3), "amr requires model_eqns = 2 (5-equation) or 3 (6-equation)")
         mpp_lim = self.get("mpp_lim", "F") == "T"
         self.prohibit(
-            num_fluids is not None and num_fluids > 1 and not mpp_lim and not bubbles_lagrange,
+            # proj_method does not support mpp_lim
+            num_fluids is not None and num_fluids > 1 and not mpp_lim and not bubbles_lagrange and self.get("proj_method", "F") != "T",
             "amr with num_fluids > 1 requires mpp_lim "
             "(its volume-fraction clamp+renormalize maintains coarse/fine alpha consistency); "
             "Lagrangian bubbles are exempt (their alphas sum to the local liquid fraction)",

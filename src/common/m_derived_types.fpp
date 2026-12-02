@@ -51,6 +51,11 @@ module m_derived_types
         real(wp), pointer, contiguous, dimension(:,:,:) :: k_Adir => null()  !< and its image under the level operator
     end type mg_level
 
+    !> Derived type for one grid of the composite (AMR) pressure solve: its vectors over the cells and one ghost layer
+    type mg_amr_grid
+        real(wp), pointer, contiguous, dimension(:,:,:,:) :: v => null()
+    end type mg_amr_grid
+
     !> Derived type for one host-side multigrid bottom level, a cell list with a 6-neighbour stencil
     type mg_bottom_level
         integer                               :: ncells

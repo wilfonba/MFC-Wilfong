@@ -19,6 +19,7 @@ module m_projection
     use m_riemann_state
     use m_projection_helpers
     use m_multigrid
+    use m_multigrid_amr
     use m_ibm, only: ib_markers, ib_vblow, ib_blowing
     use m_thermochem, only: num_species, molecular_weights, gas_constant, get_mixture_molecular_weight, &
         & get_mixture_specific_heat_cv_mass, get_mixture_energy_mass, get_species_enthalpies_rt
@@ -29,7 +30,12 @@ module m_projection
     implicit none
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
-        & s_projection_rates, s_projection_apply, s_finalize_projection_module
+        & s_projection_rates, s_projection_apply, s_projection_frame, s_finalize_projection_module, proj_phase_system, &
+        & proj_phase_correct
+
+    !> Phases of an AMR block's stage (s_projection_apply): its star faces and pressure system, before the base grid's composite
+    !! solve, and its correction, after
+    integer, parameter :: proj_phase_system = 1, proj_phase_correct = 2
 
     real(wp), allocatable, dimension(:,:,:,:) :: u_face             !< face velocity; index j is the face between cells j and j+1
     real(wp), allocatable, dimension(:,:,:,:) :: u0_face            !< the face velocity that transported the current stage
@@ -77,21 +83,42 @@ module m_projection
     type(int_bounds_info), dimension(3, 2) :: ghost_bounds
     $:GPU_DECLARE(create='[face_bounds, plane_bounds, ghost_bounds]')
 
+    !> AMR frames (s_projection_frame): the face velocities (u_face in 1:num_dims, u0_face after) and the stage pressure (1),
+    !! step-start pressure (2) and pressure rate (3) of the base grid (frame 0) and of each block; whether a frame's faces are seeded
+    integer                                     :: cur_frame = 0
+    real(wp), allocatable, dimension(:,:,:,:,:) :: frame_u, frame_p
+    logical, dimension(0:mga_max_blocks)        :: frame_ready = .false.
+    logical                                     :: block_frame = .false.  !< the working frame is an AMR block
+    logical, dimension(3)                       :: seam_lo_base, seam_hi_base, has_pres_out_base
+    !> Base-grid cells whose high face in direction d is a block's edge (bit d - 1 set): the stage-lag correction skips those
+    !! faces on both levels, since its fluxes are not in the AMR flux registers
+    integer, allocatable, dimension(:,:,:) :: edge_mask
+    logical                                :: edge_mask_built = .false.
+    $:GPU_DECLARE(create='[edge_mask]')
+    $:GPU_DECLARE(create='[frame_u, frame_p, block_frame]')
+
 contains
 
     !> Allocates the projection's face and pressure arrays and sets its boundary data and loop bounds
     impure subroutine s_initialize_projection_module()
 
-        integer :: n_ghost
+        integer :: i
 
-        @:ALLOCATE(u_face(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:num_dims))
-        @:ALLOCATE(u0_face(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:num_dims))
-        @:ALLOCATE(divu_face(0:m, 0:n, 0:p), p_rate(0:m, 0:n, 0:p), p_stage(0:m, 0:n, 0:p), p_step0(0:m, 0:n, 0:p))
-        @:ALLOCATE(face_flux(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end), &
-                   & rhostar(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
-        @:ALLOCATE(p_diag(0:m, 0:n, 0:p), p_sys_rhs(0:m, 0:n, 0:p))
-        @:ALLOCATE(p_guess(0:m, 0:n, 0:p), cond_x(-1:m, 0:n, 0:p), cond_y(0:m, -1:n, 0:p), cond_z(0:m, 0:n, -1:p))
-        @:ALLOCATE(p_solved(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
+        @:ALLOCATE(u_face(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, 1:num_dims))
+        @:ALLOCATE(u0_face(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, 1:num_dims))
+        @:ALLOCATE(divu_face(0:m_alloc, 0:n_alloc, 0:p_alloc), p_rate(0:m_alloc, 0:n_alloc, 0:p_alloc))
+        @:ALLOCATE(p_stage(0:m_alloc, 0:n_alloc, 0:p_alloc), p_step0(0:m_alloc, 0:n_alloc, 0:p_alloc))
+        @:ALLOCATE(face_flux(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end), &
+                   & rhostar(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
+        @:ALLOCATE(p_diag(0:m_alloc, 0:n_alloc, 0:p_alloc), p_sys_rhs(0:m_alloc, 0:n_alloc, 0:p_alloc))
+        @:ALLOCATE(p_guess(0:m_alloc, 0:n_alloc, 0:p_alloc), cond_x(-1:m_alloc, 0:n_alloc, 0:p_alloc))
+        @:ALLOCATE(cond_y(0:m_alloc, -1:n_alloc, 0:p_alloc), cond_z(0:m_alloc, 0:n_alloc, -1:p_alloc))
+        @:ALLOCATE(p_solved(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
 
         ! Zeroed so that copying u_face over the whole buffer (s_projection_apply) never moves unset values
         u_face = 0._wp
@@ -100,7 +127,8 @@ contains
         p_solved_sf(1)%sf => p_solved  ! Alias to reuse existing buffer population routine
         $:GPU_ENTER_DATA(copyin='[p_solved_sf(1)%sf]')
         $:GPU_ENTER_DATA(attach='[p_solved_sf(1)%sf]')
-        @:ALLOCATE(solid(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
+        @:ALLOCATE(solid(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
         solid = 0._stp
         $:GPU_UPDATE(device='[solid]')
         solid_sf(1)%sf => solid
@@ -119,6 +147,41 @@ contains
         @:ALLOCATE(bc_face_x(0:n, 0:p, 1:2), bc_face_y(0:merge(m, 0, n > 0), 0:p, 1:2), bc_face_z(0:merge(m, 0, p > 0), &
                    & 0:merge(n, 0, p > 0), 1:2))
         faces_ready = .false.
+        call s_projection_set_bounds()
+
+        well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_well_balanced
+        $:GPU_UPDATE(device='[well_balanced_st]')
+        if (well_balanced_st) then
+            @:ALLOCATE(curv(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, 1:2))
+            @:ALLOCATE(grad_alpha(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                   & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, 0:3))
+        else
+            @:ALLOCATE(curv(0:0, 0:0, 0:0, 1:2), grad_alpha(0:0, 0:0, 0:0, 0:3))
+        end if
+
+        @:PROHIBIT(amr .and. num_procs > 1, "proj_method with amr runs on one rank: the composite pressure solve is not yet parallel")
+        ! AMR: the base grid's state is frame 0; block k's is kept in frame k while another grid is being advanced
+        if (amr) then
+            do i = 1, 3
+                seam_lo_base(i) = seam_lo(i); seam_hi_base(i) = seam_hi(i); has_pres_out_base(i) = has_pres_out(i)
+            end do
+            @:ALLOCATE(frame_u(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                       & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, 1:2*num_dims, 0:mga_max_blocks))
+            @:ALLOCATE(frame_p(0:m_alloc, 0:n_alloc, 0:p_alloc, 1:3, 0:mga_max_blocks))
+            @:ALLOCATE(edge_mask(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
+                       & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
+            frame_u = 0._wp; frame_p = 0._wp
+            $:GPU_UPDATE(device='[frame_u, frame_p]')
+        end if
+
+    end subroutine s_initialize_projection_module
+
+    !> Loop bounds of the current grid (the base grid, or an AMR block's while it is being advanced)
+    impure subroutine s_projection_set_bounds()
+
+        integer :: n_ghost
+
         do n_ghost = 1, 2
             ghost_bounds(:,n_ghost)%beg = 0
             ghost_bounds(1, n_ghost)%end = m
@@ -140,16 +203,228 @@ contains
         #:endfor
         $:GPU_UPDATE(device='[face_bounds, plane_bounds, ghost_bounds]')
 
-        well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_well_balanced
-        $:GPU_UPDATE(device='[well_balanced_st]')
-        if (well_balanced_st) then
-            @:ALLOCATE(curv(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:2))
-            @:ALLOCATE(grad_alpha(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 0:3))
+    end subroutine s_projection_set_bounds
+
+    !> AMR: make frame f the projection's working state (0: the base grid; k: block k, whose grid the caller has swapped in). The
+    !! arrays that outlive a call (the face velocities, the stage and step-start pressures and the pressure rate) are kept per
+    !! frame. A block's edges are coarse-fine faces: coupled, as a rank seam is, to ghosts the composite solve fills
+    impure subroutine s_projection_frame(f)
+
+        integer, intent(in) :: f
+        integer             :: i, j, k, l, f_old
+
+        if (f == cur_frame) return
+        @:PROHIBIT(f > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
+        f_old = cur_frame
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]', firstprivate='[f, f_old]')
+        do l = idwbuff_alloc(3)%beg, idwbuff_alloc(3)%end
+            do k = idwbuff_alloc(2)%beg, idwbuff_alloc(2)%end
+                do j = idwbuff_alloc(1)%beg, idwbuff_alloc(1)%end
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do i = 1, num_dims
+                        frame_u(j, k, l, i, f_old) = u_face(j, k, l, i)
+                        frame_u(j, k, l, num_dims + i, f_old) = u0_face(j, k, l, i)
+                        u_face(j, k, l, i) = frame_u(j, k, l, i, f)
+                        u0_face(j, k, l, i) = frame_u(j, k, l, num_dims + i, f)
+                    end do
+                    if (j >= 0 .and. k >= 0 .and. l >= 0 .and. j <= m_alloc .and. k <= n_alloc .and. l <= p_alloc) then
+                        frame_p(j, k, l, 1, f_old) = p_stage(j, k, l)
+                        frame_p(j, k, l, 2, f_old) = p_step0(j, k, l)
+                        frame_p(j, k, l, 3, f_old) = p_rate(j, k, l)
+                        p_stage(j, k, l) = frame_p(j, k, l, 1, f)
+                        p_step0(j, k, l) = frame_p(j, k, l, 2, f)
+                        p_rate(j, k, l) = frame_p(j, k, l, 3, f)
+                    end if
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        frame_ready(f_old) = faces_ready
+        faces_ready = frame_ready(f)
+        cur_frame = f
+        block_frame = f > 0
+        do i = 1, 3
+            seam_lo(i) = block_frame .or. seam_lo_base(i)
+            seam_hi(i) = block_frame .or. seam_hi_base(i)
+            has_pres_out(i) = has_pres_out_base(i) .and. .not. block_frame
+        end do
+        $:GPU_UPDATE(device='[block_frame, seam_lo, seam_hi, has_pres_out]')
+        call s_projection_set_bounds()
+
+    end subroutine s_projection_frame
+
+    !> Mark the base-grid faces on the edges of the level-1 blocks (static blocks, one rank)
+    impure subroutine s_build_edge_mask()
+
+        integer :: blk, d, side, face
+        integer :: lo(3), hi(3), flo(3), fhi(3)
+
+        edge_mask = 0
+        do blk = 1, amr_num_blocks
+            if (amr_block_level(blk) /= 1) cycle
+            lo = 0; hi = 0
+            lo(1:num_dims) = amr_region_lo_all(1:num_dims, blk); hi(1:num_dims) = amr_region_hi_all(1:num_dims, blk)
+            do d = 1, num_dims
+                do side = 1, 2
+                    face = merge(lo(d) - 1, hi(d), side == 1)
+                    flo = lo; fhi = hi; flo(d) = face; fhi(d) = face
+                    edge_mask(flo(1):fhi(1),flo(2):fhi(2),flo(3):fhi(3)) = ior(edge_mask(flo(1):fhi(1),flo(2):fhi(2), &
+                              & flo(3):fhi(3)), 2**(d - 1))
+                end do
+            end do
+        end do
+        $:GPU_UPDATE(device='[edge_mask]')
+        edge_mask_built = .true.
+
+    end subroutine s_build_edge_mask
+
+    !> Whether the face between cell (j, k, l) and the next one in direction dir is a coarse-fine face: a block's edge, seen from
+    !! the block or from the base grid
+    pure function f_edge_face(dir, j, k, l) result(edge)
+
+        $:GPU_ROUTINE(function_name='f_edge_face', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: dir, j, k, l
+        logical             :: edge
+        integer             :: idx(3), last(3)
+
+        if (block_frame) then
+            idx = [j, k, l]; last = [m, n, p]
+            edge = idx(dir) == -1 .or. idx(dir) == last(dir)
         else
-            @:ALLOCATE(curv(0:0, 0:0, 0:0, 1:2), grad_alpha(0:0, 0:0, 0:0, 0:3))
+            edge = btest(edge_mask(j, k, l), dir - 1)
         end if
 
-    end subroutine s_initialize_projection_module
+    end function f_edge_face
+
+    !> The blocks' ghost shifts for the composite solve, from the ghost densities the blocks left in slot mga_h. A ghost's pressure
+    !! is the base pressure interpolated to it (m_multigrid_amr) plus, per direction, the body force over its offset off (in base
+    !! cells) from its parent, on the difference between its own density and the base face's: the interpolated part is then only
+    !! what the base grid's face balance leaves, and a fluid at rest stays at rest across a block's edge
+    subroutine s_block_shifts(accel)
+
+        real(wp), dimension(3), intent(in) :: accel
+        integer                            :: g, i, j, k, l, ratio, nx, ny, nz, gy, gz
+        integer                            :: lo(3), cell(3), nbr(3), idx(3)
+        real(wp)                           :: off, width, shift
+
+        ratio = amr_ref_ratio
+        do g = 1, amr_num_blocks
+            lo = mga_lo(:,g)
+            nx = mga_last(1, g)
+            ny = mga_last(2, g)
+            nz = mga_last(3, g)
+            gy = merge(1, 0, ny > 0)
+            gz = merge(1, 0, nz > 0)
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, nbr, idx, off, width, shift]', firstprivate='[ratio, &
+                                & lo]', copyin='[accel]')
+            do l = -gz, nz + gz
+                do k = -gy, ny + gy
+                    do j = -1, nx + 1
+                        if (j < 0 .or. j > nx .or. k < 0 .or. k > ny .or. l < 0 .or. l > nz) then
+                            idx = [j, k, l]
+                            cell = lo
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = 1, num_dims
+                                cell(i) = lo(i) + floor(real(idx(i), wp)/real(ratio, wp))
+                            end do
+                            shift = 0._wp
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = 1, num_dims
+                                off = (real(modulo(idx(i), ratio), wp) + 0.5_wp)/real(ratio, wp) - 0.5_wp
+                                if (i == 1) width = dx(cell(1))
+                                if (i == 2) width = dy(cell(2))
+                                if (i == 3) width = dz(cell(3))
+                                nbr = cell
+                                nbr(i) = cell(i) + merge(1, -1, off > 0._wp)
+                                shift = shift + accel(i)*off*width*(mga_grid(g)%v(j, k, l, mga_h) - 0.5_wp*(rhostar(cell(1), &
+                                    & cell(2), cell(3)) + rhostar(nbr(1), nbr(2), nbr(3))))
+                            end do
+                            mga_grid(g)%v(j, k, l, mga_h) = shift
+                        end if
+                    end do
+                end do
+            end do
+            $:END_GPU_PARALLEL_LOOP()
+        end do
+
+    end subroutine s_block_shifts
+
+    !> The base grid's face velocity on the blocks' edges: the mean of the fine faces' predictor (kept in the blocks' frames) less,
+    !! once solved (tau > 0), the composite solve's flux through the face. Both levels then move the same volume through an edge
+    subroutine s_sync_edge_faces(tau)
+
+        real(wp), intent(in) :: tau
+        integer              :: g, d, side, j, k, l, a, b, c, ratio, fine_face, kids
+        integer              :: lo(3), hi(3), flo(3), fhi(3), rr(3), fi(3)
+        real(wp)             :: total, area
+
+        ratio = amr_ref_ratio
+        kids = ratio**(num_dims - 1)
+        do g = 1, amr_num_blocks
+            call s_mga_block_cells(g, lo, hi)
+            do d = 1, num_dims
+                rr = merge(ratio - 1, 0, [1, 2, 3] <= num_dims)
+                rr(d) = 0
+                do side = 1, 2
+                    flo = lo
+                    fhi = hi
+                    flo(d) = merge(lo(d) - 1, hi(d), side == 1)
+                    fhi(d) = flo(d)
+                    fine_face = merge(-1, mga_last(d, g), side == 1)
+                    $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, fi, total, area]', firstprivate='[ratio, kids, &
+                                        & lo, rr, fine_face, d, g, tau]')
+                    do l = flo(3), fhi(3)
+                        do k = flo(2), fhi(2)
+                            do j = flo(1), fhi(1)
+                                total = 0._wp
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do c = 0, rr(3)
+                                    $:GPU_LOOP(parallelism='[seq]')
+                                    do b = 0, rr(2)
+                                        $:GPU_LOOP(parallelism='[seq]')
+                                        do a = 0, rr(1)
+                                            fi = [ratio*(j - lo(1)) + a, ratio*(k - lo(2)) + b, ratio*(l - lo(3)) + c]
+                                            fi(d) = fine_face
+                                            total = total + frame_u(fi(1), fi(2), fi(3), d, g)
+                                        end do
+                                    end do
+                                end do
+                                u_face(j, k, l, d) = total/real(kids, wp)
+                                if (tau > 0._wp) then
+                                    area = 1._wp
+                                    if (d /= 1) area = area*dx(j)
+                                    if (num_dims > 1 .and. d /= 2) area = area*dy(k)
+                                    if (num_dims > 2 .and. d /= 3) area = area*dz(l)
+                                    u_face(j, k, l, d) = u_face(j, k, l, d) - tau*mga_grid(0)%v(j, k, l, mga_flux + d)/area
+                                end if
+                            end do
+                        end do
+                    end do
+                    $:END_GPU_PARALLEL_LOOP()
+                end do
+            end do
+        end do
+
+    end subroutine s_sync_edge_faces
+
+    !> The working frame's solved pressure, ghosts included, from the composite solve
+    subroutine s_composite_pressure()
+
+        integer :: j, k, l, g
+
+        g = cur_frame
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', firstprivate='[g]')
+        do l = ghost_bounds(3, 1)%beg, ghost_bounds(3, 1)%end
+            do k = ghost_bounds(2, 1)%beg, ghost_bounds(2, 1)%end
+                do j = ghost_bounds(1, 1)%beg, ghost_bounds(1, 1)%end
+                    p_solved(j, k, l) = real(mga_grid(g)%v(j, k, l, mga_x), stp)
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_composite_pressure
 
     !> Copy the boundary code of each domain face from bc_type, on the host where pre-process left it
     impure subroutine s_projection_face_codes(bc_type)
@@ -306,6 +581,7 @@ contains
         integer             :: code
 
         code = 0
+        if (block_frame) return
         select case (dir)
         case (1)
             if (j == -1) code = bc_face_x(k, l, 1)
@@ -333,6 +609,7 @@ contains
         integer :: i, j, k, l, offs, recon_width
 
         if (id == 1) then
+            if (amr) call s_projection_frame(merge(amr_cur, 0, amr_in_fine_advance))
             ! A reacting surface's blowing, which s_ib_faces puts on the faces its ghost cells share with the gas, at rank seams too
             if (ib_blowing) then
                 do i = 1, num_dims
@@ -340,7 +617,7 @@ contains
                 end do
             end if
             if (.not. faces_ready) then
-                call s_projection_face_codes(bc_type)
+                if (.not. block_frame) call s_projection_face_codes(bc_type)
                 if (ib) call s_build_solid(bc_type)
                 call s_projection_init_faces(q_prim_vf)
                 faces_ready = .true.
@@ -365,7 +642,7 @@ contains
                 end do
             end do
             $:END_GPU_PARALLEL_LOOP()
-            call s_dirichlet_faces(q_prim_vf)
+            if (.not. block_frame) call s_dirichlet_faces(q_prim_vf)
         end if
 
         ! Reconstruction stencil half-width, for the immersed-boundary fallback below
@@ -464,6 +741,9 @@ contains
                             else
                                 face_flux(j, k, l) = u_f*qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%E)
                             end if
+                            ! AMR refluxes every equation's flux, and the volume fractions' source through the face velocity
+                            flux_rsx_vf(j, k, l, eqn_idx%E) = 0._wp
+                            if (amr) flux_src_rsx_vf(j, k, l, eqn_idx%adv%beg) = u_f
                             ! The color function is not reconstructed; upwind its cell value
                             if (surface_tension) then
                                 if (upwind_l) then
@@ -844,8 +1124,9 @@ contains
 
     end subroutine s_compute_curvature
 
-    !> Pressure solve and correction on the blended (star) state of one RK stage
-    impure subroutine s_projection_apply(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, rkc, stage)
+    !> Pressure solve and correction on the blended (star) state of one RK stage. With AMR the blocks go first, each with phase
+    !! proj_phase_system, then the base grid, which solves the composite system, then each block with proj_phase_correct
+    impure subroutine s_projection_apply(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, rkc, stage, phase)
 
         type(scalar_field), dimension(sys_size), intent(inout)                                     :: q_cons_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in)                                 :: bc_type
@@ -853,11 +1134,20 @@ contains
         type(scalar_field), intent(inout)                                                          :: q_T_sf
         real(wp), dimension(4), intent(in)                                                         :: rkc
         integer, intent(in)                                                                        :: stage
+        integer, intent(in), optional                                                              :: phase
         real(wp)                                                                                   :: tau
         real(wp), dimension(3)                                                                     :: accel
+        logical                                                                                    :: do_system, do_correct
 
         tau = rkc(3)*dt/rkc(4)
+        do_system = .true.
+        do_correct = .true.
+        if (present(phase)) then
+            do_system = phase == proj_phase_system
+            do_correct = phase == proj_phase_correct
+        end if
 
+        if (amr) call s_projection_frame(merge(amr_cur, 0, amr_in_fine_advance))
         call s_populate_variables_buffers(bc_type, q_cons_vf, pb_in, mv_in, q_T_sf)
 
         accel = 0._wp
@@ -868,26 +1158,63 @@ contains
             #:endfor
         end if
 
-        call s_face_predictor(q_cons_vf, tau, accel)
-        call s_assemble_pressure_system(q_cons_vf, tau, rkc, stage)
-
-        if (stage == 1) then
-            proj_pcg_iters = 0
-            proj_pcg_res = 0._wp
+        call s_star_fields(q_cons_vf)
+        if (do_system) then
+            call s_face_predictor(q_cons_vf, tau, accel)
+            call s_assemble_pressure_system(q_cons_vf, tau, rkc, stage)
+            call s_projection_conductances()
+            ! A block's system waits for the base grid's solve; its star density sets its ghost shifts (s_block_shifts)
+            if (block_frame) call s_mga_set_grid(cur_frame, p_diag, cond_x, cond_y, cond_z, p_sys_rhs, p_guess, rhostar)
         end if
-        call nvtxStartRange("PROJ-PCG")
-        call s_pressure_solve(bc_type)
-        call nvtxEndRange
 
-        ! Momentum moves before the correction so both sides of a rank seam upwind the same state
-        if (proj_lag_corr == 2) call s_mass_lag(q_cons_vf, tau, .true.)
-        call s_correct_faces(q_cons_vf, tau, accel)
-        if (proj_lag_corr > 0) call s_mass_lag(q_cons_vf, tau, .false.)
-        call s_rebuild_energy(q_cons_vf, tau)
+        if (block_frame) then
+            if (do_correct) call s_composite_pressure()
+        else
+            if (stage == 1) then
+                proj_pcg_iters = 0
+                proj_pcg_res = 0._wp
+            end if
+            call nvtxStartRange("PROJ-PCG")
+            call s_pressure_solve(bc_type, accel)
+            call nvtxEndRange
+        end if
+
+        if (do_correct) then
+            ! Momentum moves before the correction so both sides of a rank seam upwind the same state
+            if (proj_lag_corr == 2) call s_mass_lag(q_cons_vf, tau, .true.)
+            call s_correct_faces(q_cons_vf, tau, accel)
+            if (proj_lag_corr > 0) call s_mass_lag(q_cons_vf, tau, .false.)
+            call s_rebuild_energy(q_cons_vf, tau)
+        end if
 
     end subroutine s_projection_apply
 
-    !> Star density and the face predictor u_face from the star cell velocities, keeping the transport velocity in u0_face
+    !> Star density with its ghosts, and the curvature of the well-balanced surface tension
+    subroutine s_star_fields(q_cons_vf)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
+        integer                                             :: i, j, k, l
+
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
+        do l = idwbuff(3)%beg, idwbuff(3)%end
+            do k = idwbuff(2)%beg, idwbuff(2)%end
+                do j = idwbuff(1)%beg, idwbuff(1)%end
+                    rhostar(j, k, l) = 0._wp
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do i = 1, num_fluids
+                        rhostar(j, k, l) = rhostar(j, k, l) + real(q_cons_vf(i)%sf(j, k, l), wp)
+                    end do
+                    rhostar(j, k, l) = max(rhostar(j, k, l), sgm_eps)
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+        if (well_balanced_st) call s_compute_curvature(q_cons_vf)
+
+    end subroutine s_star_fields
+
+    !> The face predictor u_face from the star cell velocities, keeping the transport velocity in u0_face
     subroutine s_face_predictor(q_cons_vf, tau, accel)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
@@ -911,24 +1238,6 @@ contains
             end do
             $:END_GPU_PARALLEL_LOOP()
         end if
-
-        ! Star density with its ghosts, and the face predictor from the star cell velocities
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
-        do l = idwbuff(3)%beg, idwbuff(3)%end
-            do k = idwbuff(2)%beg, idwbuff(2)%end
-                do j = idwbuff(1)%beg, idwbuff(1)%end
-                    rhostar(j, k, l) = 0._wp
-                    $:GPU_LOOP(parallelism='[seq]')
-                    do i = 1, num_fluids
-                        rhostar(j, k, l) = rhostar(j, k, l) + real(q_cons_vf(i)%sf(j, k, l), wp)
-                    end do
-                    rhostar(j, k, l) = max(rhostar(j, k, l), sgm_eps)
-                end do
-            end do
-        end do
-        $:END_GPU_PARALLEL_LOOP()
-
-        if (well_balanced_st) call s_compute_curvature(q_cons_vf)
 
         ! Body forces and well-balanced surface tension enter on faces, where they meet the pressure gradient that balances them.
         ! A Dirichlet face keeps its prescribed velocity and the normal velocity vanishes on walls
@@ -962,6 +1271,7 @@ contains
             end if
         #:endfor
         if (ib) call s_ib_faces()
+        if (amr .and. .not. block_frame) call s_sync_edge_faces(0._wp)
 
     end subroutine s_face_predictor
 
@@ -1086,6 +1396,7 @@ contains
             end if
         #:endfor
         if (ib) call s_ib_faces()
+        if (amr .and. .not. block_frame) call s_sync_edge_faces(tau)
 
     end subroutine s_correct_faces
 
@@ -1171,9 +1482,12 @@ contains
         logical, intent(in)                                    :: mom
         real(wp)                                               :: lag_div_q, lag_div_u, du_face, u_f
         integer                                                :: lag_var, q_idx, j, k, l, n_alpha, n_spec, var_beg, var_end
+        logical                                                :: amr_on
 
         ! A lone fluid's alpha is 1, which the difference leaves unchanged; a reacting mixture's species move with its density
 
+        amr_on = amr
+        if (amr .and. .not. edge_mask_built) call s_build_edge_mask()
         n_alpha = merge(0, num_fluids, num_fluids == 1)
         n_spec = merge(num_species, 0, chemistry)
         var_beg = merge(num_fluids + n_alpha + n_spec + 1, 1, mom)
@@ -1188,7 +1502,8 @@ contains
             else
                 q_idx = eqn_idx%mom%beg + lag_var - num_fluids - n_alpha - n_spec - 1
             end if
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f]', firstprivate='[q_idx]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f]', &
+                                & firstprivate='[q_idx, amr_on]')
             do l = 0, p
                 do k = 0, n
                     do j = 0, m
@@ -1210,6 +1525,9 @@ contains
                                     & real(p_solved(${SF(' + 1')}$), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) u_f = 0._wp
                                 du_face = u_f - u0_face(j, k, l, ${NORM_DIR}$)
+                                if (amr_on) then
+                                    if (f_edge_face(${NORM_DIR}$, j, k, l)) du_face = 0._wp
+                                end if
                                 lag_div_q = lag_div_q + du_face*real(merge(q_cons_vf(q_idx)%sf(j, k, l), &
                                                                      & q_cons_vf(q_idx)%sf(${SF(' + 1')}$), u_f >= 0._wp), &
                                                                      & wp)/d${XYZ}$(${SV}$)
@@ -1222,6 +1540,9 @@ contains
                                     & real(p_solved(j, k, l), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, ${SF(' - 1')}$))) u_f = 0._wp
                                 du_face = u_f - u0_face(${SF(' - 1')}$, ${NORM_DIR}$)
+                                if (amr_on) then
+                                    if (f_edge_face(${NORM_DIR}$, ${SF(' - 1')}$)) du_face = 0._wp
+                                end if
                                 lag_div_q = lag_div_q - du_face*real(merge(q_cons_vf(q_idx)%sf(${SF(' - 1')}$), &
                                                                      & q_cons_vf(q_idx)%sf(j, k, l), u_f >= 0._wp), &
                                                                      & wp)/d${XYZ}$(${SV}$)
@@ -1297,31 +1618,38 @@ contains
 
     end subroutine s_projection_conductances
 
-    !> Solve the pressure system for p_solved, with filled ghosts, from the initial guess in p_guess
-    impure subroutine s_pressure_solve(bc_type)
+    !> Solve the pressure system for p_solved, with filled ghosts, from the initial guess in p_guess; with AMR, the composite
+    !! system of the base grid and the blocks, whose own systems they have handed to m_multigrid_amr
+    impure subroutine s_pressure_solve(bc_type, accel)
 
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
+        real(wp), dimension(3), intent(in)                         :: accel  !< body-force acceleration
         real(wp)                                                   :: res
         integer                                                    :: iters, j, k, l
 
         call nvtxStartRange("PROJ-MG-BUILD")
-        call s_projection_conductances()
         call s_mg_set_operator(p_diag, cond_x, cond_y, cond_z)
         call nvtxEndRange
         if (any(has_pres_out)) call s_pout_rhs()
-        call s_mg_solve(p_sys_rhs, p_guess, iters, res)
-        proj_pcg_iters = proj_pcg_iters + iters
-        proj_pcg_res = max(proj_pcg_res, res)
-
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
-        do l = 0, p
-            do k = 0, n
-                do j = 0, m
-                    p_solved(j, k, l) = real(p_guess(j, k, l), stp)
+        if (amr) then
+            call s_block_shifts(accel)
+            call s_mga_set_grid(0, p_diag, cond_x, cond_y, cond_z, p_sys_rhs, p_guess)
+            call s_mga_solve(iters, res)
+            call s_composite_pressure()
+        else
+            call s_mg_solve(p_sys_rhs, p_guess, iters, res)
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        p_solved(j, k, l) = real(p_guess(j, k, l), stp)
+                    end do
                 end do
             end do
-        end do
-        $:END_GPU_PARALLEL_LOOP()
+            $:END_GPU_PARALLEL_LOOP()
+        end if
+        proj_pcg_iters = proj_pcg_iters + iters
+        proj_pcg_res = max(proj_pcg_res, res)
         call s_populate_scalar_buffers(bc_type, p_solved_sf)
         if (any(has_pres_out)) call s_pout_ghosts()
 
@@ -1389,6 +1717,10 @@ contains
         @:DEALLOCATE(solid)
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_diag, p_sys_rhs, p_guess)
         @:DEALLOCATE(cond_x, cond_y, cond_z, p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
+        if (amr) then
+            @:DEALLOCATE(frame_u, frame_p, edge_mask)
+            call s_finalize_multigrid_amr()
+        end if
         call s_finalize_multigrid_module()
 
     end subroutine s_finalize_projection_module

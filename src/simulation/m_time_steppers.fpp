@@ -32,12 +32,12 @@ module m_time_steppers
     use m_nvtx
     use m_thermochem, only: num_species
     use m_body_forces
-    use m_projection, only: s_projection_apply
+    use m_projection, only: s_projection_apply, proj_phase_system, proj_phase_correct
     use m_diffusion_sts, only: s_diffusion_sts, f_sts_stages, f_sts_bound
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
-    use m_amr_stage, only: s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_split_fine, &
+    use m_amr_stage, only: s_amr_projection_fine, s_amr_fill_levels, s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_split_fine, &
         & s_amr_igr_keep_sigma
     use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_mass
     use m_amr_state, only: amr_q0, amr_q0s
@@ -614,7 +614,16 @@ contains
                 $:END_GPU_PARALLEL_LOOP()
             end if
 
-            if (proj_method) call s_projection_apply(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s)
+            if (proj_method) then
+                ! AMR: the blocks' ghosts take the base grid's star state and the blocks build their pressure systems; the base
+                ! grid's projection solves the composite system; the blocks then take their corrections from it
+                if (amr) then
+                    call s_amr_fill_levels(amr_q0, 1, amr_num_levels)
+                    call s_amr_projection_fine(bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s, proj_phase_system)
+                end if
+                call s_projection_apply(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s)
+                if (amr) call s_amr_projection_fine(bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s, proj_phase_correct)
+            end if
 
             call s_stage_hooks_pre_ib(q_cons_ts(1)%vf, q_prim_vf, rhs_vf, rk_coef(s, 3)*dt/rk_coef(s, 4), .false., q_T_sf)
 

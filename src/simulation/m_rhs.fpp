@@ -780,6 +780,7 @@ contains
                         call s_projection_rhs(id, qR_rsx_vf, qL_rsx_vf, q_prim_qp%vf, rhs_vf, bc_type)
                         if (surface_tension .or. ((viscous .or. heat_conduction .or. chem_params%diffusion) .and. .not. diff_sts)) &
                             & call s_projection_source_rhs(id, q_T_sf, rhs_vf)
+                        if (amr) call s_amr_capture_boundary_flux(id, stage)
                         cycle
                     end if
 

@@ -1222,6 +1222,8 @@ contains
             end do
         end if
 
+        ! The projection keeps its state per block, so its blocks advance one at a time
+        if (amr .and. proj_method) amr_bat_lim = 1
         if (amr) then
             ! the batched fine advance runs one s_compute_rhs over up to amr_bat_lim same-extent blocks stacked along the last
             ! active dimension, each with its ghost shell: the scratch must hold that slab. A block is bounded by amr_maxc_fit

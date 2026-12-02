@@ -20,6 +20,7 @@ module m_amr_stage
     use m_variables_conversion, only: s_convert_primitive_to_conservative_variables, s_initialize_mv, s_initialize_pb
     use m_mpi_common, only: s_mpi_allreduce_sum
     use m_igr, only: jac
+    use m_projection, only: s_projection_apply
     use m_amr
     use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_pose_begin, s_amr_ib_pose
     use m_ibm, only: s_correct_ib_subcycle_impulse, ib_dt_frac
@@ -34,7 +35,7 @@ module m_amr_stage
     implicit none
 
     private
-    public :: s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_relax_fine, s_amr_split_fine, &
+    public :: s_amr_projection_fine, s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_relax_fine, s_amr_split_fine, &
         & s_amr_apply_ic_patches, s_amr_fill_levels, s_amr_igr_keep_sigma, s_amr_acoustic_rows, s_amr_lag_init, s_amr_lag_refresh
 
     !> cell-local end-of-step operators of s_amr_fine_cell_op
@@ -483,6 +484,33 @@ contains
         amr_bat_n = nb
 
     end subroutine s_amr_fine_cell_op
+
+    !> One phase of the projection of the owned blocks' stage (lock-step), each on its own grid: before the base grid's projection
+    !! their pressure systems (proj_phase_system), which its composite solve takes in, and after it their corrections. A block's
+    !! ghosts hold the base grid's star state (s_amr_fill_levels before the stage's projection)
+    impure subroutine s_amr_projection_fine(bc_type, pb_in, mv_in, q_T_sf, rkc, stage, phase)
+
+        type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
+        real(stp), dimension(:,:,:,:,:), intent(inout)             :: pb_in, mv_in
+        type(scalar_field), intent(inout)                          :: q_T_sf
+        real(wp), dimension(4), intent(in)                         :: rkc
+        integer, intent(in)                                        :: stage, phase
+        integer                                                    :: kk, nb
+
+        call s_amr_refresh_my_blocks()
+        nb = amr_bat_n; amr_bat_n = 1  ! one block's extents in the frame, not a batch slab
+        do kk = 1, amr_n_my
+            call s_amr_select_slot(amr_my_blk(kk))
+            call s_amr_fine_enter()
+            amr_in_fine_advance = .true.
+            call s_projection_apply(amr_cons_br, bc_type, pb_in, mv_in, q_T_sf, rkc, stage, phase)
+            amr_in_fine_advance = .false.
+            call s_amr_fine_leave()
+        end do
+        amr_bat_n = nb
+        call s_amr_select_slot(1)  ! the next stage's coarse RHS captures creg into slot 1
+
+    end subroutine s_amr_projection_fine
 
     !> Fresh start: set every owned fine block to the initial condition patches evaluated at its own cell centers, replacing the
     !! data interpolated from level 0, then restrict. Skipped when the patches alone do not reproduce the level-0 data.
