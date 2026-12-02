@@ -20,20 +20,21 @@ module m_multigrid_amr
 
     implicit none
 
-    private; public :: s_mga_set_grid, s_mga_solve, s_mga_block_cells, s_finalize_multigrid_amr, mga_grid, mga_x, mga_h, mga_flux, mga_lo, &
+    private; public :: s_mga_set_grid, s_mga_solve, s_mga_block_cells, s_finalize_multigrid_amr, mga_grid, mga_x, mga_h, mga_flux, mga_own, mga_lo, &
         & mga_last, mga_max_blocks
 
     integer, parameter :: mga_max_blocks = 8
     !> Slots of a grid's vectors: the diagonal, the face conductances (v_cond + d; cell j holds the face to j + 1, from j = -1),
     !! the cell weight (0 under a block), the right-hand side, the blocks' ghost shift, the solution, the BiCGStab vectors, and on
-    !! the base grid the blocks' edge fluxes (mga_flux + d, indexed as the conductances)
+    !! the base grid the blocks' edge fluxes (mga_flux + d, indexed as the conductances) and the block over each cell (mga_own)
     integer, parameter :: v_diag = 1, v_cond = 1, v_w = 5, v_b = 6, mga_h = 7, mga_x = 8, v_r = 9, v_rh = 10, v_p = 11, v_v = 12, &
-        & v_t = 13, v_y = 14, v_z = 15, mga_flux = 15, num_vec = 18
+        & v_t = 13, v_y = 14, v_z = 15, mga_flux = 15, mga_own = 19, num_vec = 19
     integer, parameter, dimension(3, 3)           :: unit = reshape([1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
     type(mg_amr_grid), dimension(0:mga_max_blocks) :: mga_grid
     $:GPU_DECLARE(create='[mga_grid]')
     integer, dimension(3,0:mga_max_blocks) :: mga_last = -1  !< last cell index of each grid, per direction
     integer, dimension(3, mga_max_blocks)  :: mga_lo = 0     !< base cell under each block's first cell
+    $:GPU_DECLARE(create='[mga_lo]')
     integer                                :: num_blocks = 0
 
 contains
@@ -55,7 +56,10 @@ contains
 
         @:PROHIBIT(g > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
         call s_mga_storage(g)
-        if (g > 0) mga_lo(1:num_dims,g) = amr_isect_lo(1:num_dims)
+        if (g > 0) then
+            mga_lo(1:num_dims,g) = amr_isect_lo(1:num_dims)
+            $:GPU_UPDATE(device='[mga_lo]')
+        end if
         gy = merge(1, 0, n > 0)
         gz = merge(1, 0, p > 0)
         shift = present(ghost)
@@ -90,8 +94,8 @@ contains
     impure subroutine s_mga_storage(g)
 
         integer, intent(in) :: g
-        integer             :: gy, gz, blk, other
-        integer             :: lo(3), hi(3), lo2(3), hi2(3)
+        integer             :: gy, gz, blk
+        integer             :: lo(3), hi(3)
 
         if (associated(mga_grid(g)%v)) then
             if (all(mga_last(:,g) == [m, n, p])) return
@@ -110,11 +114,7 @@ contains
                 @:PROHIBIT(amr_block_level(blk) /= 1 .or. mga_last(1, blk) < 0, "proj_method with amr: a block without a system")
                 call s_mga_block_cells(blk, lo, hi)
                 mga_grid(0)%v(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3),v_w) = 0._wp
-                do other = 1, blk - 1
-                    call s_mga_block_cells(other, lo2, hi2)
-                    @:PROHIBIT(all(lo - 1 <= hi2 .and. hi + 1 >= lo2), &
-                               & "proj_method with amr: blocks must be at least one base cell apart")
-                end do
+                mga_grid(0)%v(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3),mga_own) = real(blk, wp)
             end do
         end if
         $:GPU_UPDATE(device='[mga_grid(g)%v]')
@@ -189,8 +189,9 @@ contains
 
     end subroutine s_mga_solve
 
-    !> Couple the levels for the vector in slot iv: the base cells under a block take the mean of its cells, the blocks' ghosts
-    !! their interpolant of the base grid (shifted if affine), and the base grid's mga_flux slots the blocks' edge fluxes
+    !> Couple the grids for the vector in slot iv: the base cells under a block take the mean of its cells, the blocks' ghosts the
+    !! cells of a block they lie in or else their interpolant of the base grid (shifted if affine), and the base grid's mga_flux
+    !! slots the blocks' edge fluxes
     impure subroutine s_mga_couple(iv, affine)
 
         integer, intent(in) :: iv
@@ -201,7 +202,7 @@ contains
             call s_mga_restrict(g, iv)
         end do
         do g = 1, num_blocks
-            call s_mga_ghosts(g, iv, affine)
+            call s_mga_ghosts(g, iv, affine, .false.)
         end do
         call s_mga_edge_flux(iv)
 
@@ -317,15 +318,16 @@ contains
 
     end subroutine s_mga_restrict
 
-    !> Block g's ghosts of slot iv from the base grid: a ghost's centre lies off = (i + 1/2)/r - 1/2 base cells from its parent's
-    !! along each direction (a locally uniform base grid), and takes the base values interpolated linearly toward the next base
-    !! cell on that side, plus the block's shift (mga_h) if affine
-    impure subroutine s_mga_ghosts(g, iv, affine)
+    !> Block g's ghosts of slot iv. A ghost inside another block takes that block's cell. Any other, unless siblings_only, is
+    !! interpolated from the base grid: its centre lies off = (i + 1/2)/r - 1/2 base cells from its parent's along each direction
+    !! (a locally uniform base grid), and it takes the base values interpolated linearly toward the next base cell on that side,
+    !! plus the block's shift (mga_h) if affine
+    impure subroutine s_mga_ghosts(g, iv, affine, siblings_only)
 
         integer, intent(in) :: g, iv
-        logical, intent(in) :: affine
-        integer             :: j, k, l, i, ratio, nx, ny, nz, gy, gz, side
-        integer             :: lo(3), cell(3), idx(3)
+        logical, intent(in) :: affine, siblings_only
+        integer             :: j, k, l, i, ratio, nx, ny, nz, gy, gz, side, own
+        integer             :: lo(3), cell(3), idx(3), fi(3)
         real(wp)            :: off, val, val_c, shift
 
         ratio = amr_ref_ratio
@@ -336,8 +338,8 @@ contains
         gy = merge(1, 0, ny > 0)
         gz = merge(1, 0, nz > 0)
         shift = merge(1._wp, 0._wp, affine)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, idx, off, val, val_c, side]', firstprivate='[ratio, shift]', &
-                            & copyin='[lo]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, idx, fi, off, val, val_c, side, own]', &
+                            & firstprivate='[ratio, shift, siblings_only]', copyin='[lo]')
         do l = -gz, nz + gz
             do k = -gy, ny + gy
                 do j = -1, nx + 1
@@ -348,16 +350,26 @@ contains
                         do i = 1, num_dims
                             cell(i) = lo(i) + floor(real(idx(i), wp)/real(ratio, wp))
                         end do
-                        val_c = mga_grid(0)%v(cell(1), cell(2), cell(3), iv)
-                        val = val_c
-                        $:GPU_LOOP(parallelism='[seq]')
-                        do i = 1, num_dims
-                            off = (real(modulo(idx(i), ratio), wp) + 0.5_wp)/real(ratio, wp) - 0.5_wp
-                            side = merge(1, -1, off > 0._wp)
-                            val = val + abs(off)*(mga_grid(0)%v(cell(1) + side*unit(1, i), cell(2) + side*unit(2, i), &
-                                & cell(3) + side*unit(3, i), iv) - val_c)
-                        end do
-                        mga_grid(g)%v(j, k, l, iv) = val + shift*mga_grid(g)%v(j, k, l, mga_h)
+                        own = nint(mga_grid(0)%v(cell(1), cell(2), cell(3), mga_own))
+                        if (own > 0) then
+                            fi = 0
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = 1, num_dims
+                                fi(i) = ratio*(cell(i) - mga_lo(i, own)) + modulo(idx(i), ratio)
+                            end do
+                            mga_grid(g)%v(j, k, l, iv) = mga_grid(own)%v(fi(1), fi(2), fi(3), iv)
+                        else if (.not. siblings_only) then
+                            val_c = mga_grid(0)%v(cell(1), cell(2), cell(3), iv)
+                            val = val_c
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = 1, num_dims
+                                off = (real(modulo(idx(i), ratio), wp) + 0.5_wp)/real(ratio, wp) - 0.5_wp
+                                side = merge(1, -1, off > 0._wp)
+                                val = val + abs(off)*(mga_grid(0)%v(cell(1) + side*unit(1, i), cell(2) + side*unit(2, i), &
+                                    & cell(3) + side*unit(3, i), iv) - val_c)
+                            end do
+                            mga_grid(g)%v(j, k, l, iv) = val + shift*mga_grid(g)%v(j, k, l, mga_h)
+                        end if
                     end if
                 end do
             end do
@@ -424,8 +436,8 @@ contains
     end subroutine s_mga_edge_flux
 
     !> Preconditioner, slot ir into slot iz: smooth the blocks with zero ghosts, give the base grid the residual it is left with
-    !! (under a block, the sum of the block's), run the base grid's multigrid cycle, add its correction to the blocks and smooth
-    !! them again against it
+    !! (under a block, the sum of the block's, its ghosts in other blocks now filled), run the base grid's multigrid cycle, add
+    !! its correction to the blocks and smooth them again against it and each other
     impure subroutine s_mga_precond(ir, iz)
 
         integer, intent(in) :: ir, iz
@@ -441,6 +453,9 @@ contains
                 call s_mga_smooth(g, ir, iz, 0)
                 call s_mga_smooth(g, ir, iz, 1)
             end do
+        end do
+        do g = 1, num_blocks
+            call s_mga_ghosts(g, iz, .false., .true.)
         end do
         call s_mga_edge_flux(iz)
 
@@ -516,7 +531,11 @@ contains
                 end do
             end do
             $:END_GPU_PARALLEL_LOOP()
-            call s_mga_ghosts(g, iz, .false.)
+        end do
+        do g = 1, num_blocks
+            call s_mga_ghosts(g, iz, .false., .false.)
+        end do
+        do g = 1, num_blocks
             do i = 1, proj_mg_sweeps
                 call s_mga_smooth(g, ir, iz, 1)
                 call s_mga_smooth(g, ir, iz, 0)

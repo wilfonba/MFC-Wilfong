@@ -304,7 +304,8 @@ contains
                 amr_nreg = sys_size + num_fluids; amr_reg_u = sys_size + 1; amr_reg_amode = .true.
             end if
         end if
-        if (surface_tension) then
+        ! The well-balanced model puts the capillary force on the projection's faces, not in a momentum flux to reflux
+        if (surface_tension .and. surface_tension_model /= surface_tension_model_well_balanced) then
             amr_reg_st = amr_nreg + 1; amr_nreg = amr_nreg + num_dims + 1
         end if
         #:for D, A, B in [(1, 2, 3), (2, 1, 3), (3, 1, 2)]

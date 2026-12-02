@@ -90,13 +90,14 @@ module m_projection
     real(wp), allocatable, dimension(:,:,:,:,:) :: frame_u, frame_p
     logical, dimension(0:mga_max_blocks)        :: frame_ready = .false.
     logical                                     :: block_frame = .false.  !< the working frame is an AMR block
+    integer                                     :: frame_lo(3) = 0, frame_ratio = 1  !< its first cell's base cell; its ratio
     logical, dimension(3)                       :: seam_lo_base, seam_hi_base, has_pres_out_base
     !> Base-grid cells whose high face in direction d is a block's edge (bit d - 1 set): the stage-lag correction skips those
     !! faces on both levels, since its fluxes are not in the AMR flux registers
     integer, allocatable, dimension(:,:,:) :: edge_mask
     logical                                :: edge_mask_built = .false.
     $:GPU_DECLARE(create='[edge_mask]')
-    $:GPU_DECLARE(create='[frame_u, frame_p, block_frame]')
+    $:GPU_DECLARE(create='[frame_u, frame_p, block_frame, frame_lo, frame_ratio]')
 
 contains
 
@@ -253,12 +254,14 @@ contains
         faces_ready = frame_ready(f)
         cur_frame = f
         block_frame = f > 0
+        frame_lo = merge(amr_isect_lo, 0, block_frame .and. [1, 2, 3] <= num_dims)
+        frame_ratio = amr_ref_ratio
         do i = 1, 3
             seam_lo(i) = block_frame .or. seam_lo_base(i)
             seam_hi(i) = block_frame .or. seam_hi_base(i)
             has_pres_out(i) = has_pres_out_base(i) .and. .not. block_frame
         end do
-        $:GPU_UPDATE(device='[block_frame, seam_lo, seam_hi, has_pres_out]')
+        $:GPU_UPDATE(device='[block_frame, frame_lo, frame_ratio, seam_lo, seam_hi, has_pres_out]')
         call s_projection_set_bounds()
 
     end subroutine s_projection_frame
@@ -289,18 +292,27 @@ contains
     end subroutine s_build_edge_mask
 
     !> Whether the face between cell (j, k, l) and the next one in direction dir is a coarse-fine face: a block's edge, seen from
-    !! the block or from the base grid
+    !! the block or from the base grid. A block's edge shared with another block is not: both compute the same face
     pure function f_edge_face(dir, j, k, l) result(edge)
 
         $:GPU_ROUTINE(function_name='f_edge_face', parallelism='[seq]', cray_inline=True)
 
         integer, intent(in) :: dir, j, k, l
         logical             :: edge
-        integer             :: idx(3), last(3)
+        integer             :: idx(3), last(3), cell(3), i
 
         if (block_frame) then
             idx = [j, k, l]; last = [m, n, p]
             edge = idx(dir) == -1 .or. idx(dir) == last(dir)
+            if (edge) then
+                ! The base cell under the ghost across the face
+                if (idx(dir) == last(dir)) idx(dir) = idx(dir) + 1
+                cell = 0
+                do i = 1, num_dims
+                    cell(i) = frame_lo(i) + floor(real(idx(i), wp)/real(frame_ratio, wp))
+                end do
+                edge = mga_grid(0)%v(cell(1), cell(2), cell(3), mga_own) < 0.5_wp
+            end if
         else
             edge = btest(edge_mask(j, k, l), dir - 1)
         end if
@@ -350,6 +362,8 @@ contains
                                 shift = shift + accel(i)*off*width*(mga_grid(g)%v(j, k, l, mga_h) - 0.5_wp*(rhostar(cell(1), &
                                     & cell(2), cell(3)) + rhostar(nbr(1), nbr(2), nbr(3))))
                             end do
+                            ! A ghost inside another block takes that block's pressure as it is
+                            if (mga_grid(0)%v(cell(1), cell(2), cell(3), mga_own) > 0.5_wp) shift = 0._wp
                             mga_grid(g)%v(j, k, l, mga_h) = shift
                         end if
                     end do
@@ -1646,8 +1660,8 @@ contains
         call nvtxEndRange
         if (any(has_pres_out)) call s_pout_rhs()
         if (amr) then
-            call s_block_shifts(accel)
             call s_mga_set_grid(0, p_diag, cond_x, cond_y, cond_z, p_sys_rhs, p_guess)
+            call s_block_shifts(accel)
             call s_mga_solve(iters, res)
             call s_composite_pressure()
         else
