@@ -30,11 +30,8 @@ module m_derived_types
 
     !> Derived type annexing an integer scalar field (SF)
     type integer_field
-#ifdef MFC_MIXED_PRECISION
-        integer(kind=1), pointer, dimension(:,:,:) :: sf => null()
-#else
+        ! Patch encodings, GPU atomics and MPI_INTEGER I/O require default-width integer metadata.
         integer, pointer, dimension(:,:,:) :: sf => null()
-#endif
     end type integer_field
 
     !> Derived type for one multigrid level's storage, 3-D arrays over its cells and ghosts
@@ -224,15 +221,11 @@ module m_derived_types
     !> conservative fields, temperature, boundary-condition types, and the
     !> patch-identity bookkeeping array.
     type ic_context
-        type(scalar_field), allocatable, dimension(:)    :: q_prim_vf  !< Primitive variables
-        type(scalar_field), allocatable, dimension(:)    :: q_cons_vf  !< Conservative variables
-        type(scalar_field)                               :: q_T_sf     !< Temperature field
-        type(integer_field), allocatable, dimension(:,:) :: bc_type    !< Boundary-condition type fields
-#ifdef MFC_MIXED_PRECISION
-        integer(kind=1), allocatable, dimension(:,:,:) :: patch_id_fp  !< Patch identities bookkeeping
-#else
-        integer, allocatable, dimension(:,:,:) :: patch_id_fp  !< Patch identities bookkeeping
-#endif
+        type(scalar_field), allocatable, dimension(:)    :: q_prim_vf    !< Primitive variables
+        type(scalar_field), allocatable, dimension(:)    :: q_cons_vf    !< Conservative variables
+        type(scalar_field)                               :: q_T_sf       !< Temperature field
+        type(integer_field), allocatable, dimension(:,:) :: bc_type      !< Boundary-condition type fields
+        integer(pid_kind), allocatable, dimension(:,:,:) :: patch_id_fp  !< Patch identities bookkeeping
     end type ic_context
 
     !> Finite-difference state for post_process: density gradient magnitude for
@@ -349,7 +342,6 @@ module m_derived_types
         real(wp), dimension(3) :: radii  !< Elliptical/ellipsoidal patch radii in x, y, z
         real(wp) :: epsilon, beta  !< The isentropic vortex parameters for the amplitude of the disturbance and domain of influence.
         real(wp), dimension(2:9) :: a  !< Used by hardcoded IC and as temporary variables.
-        logical :: non_axis_sym
 
         ! Geometry 13 (2D modal Fourier): fourier_cos(n), fourier_sin(n) for mode n
         real(wp), dimension(1:max_2d_fourier_modes) :: fourier_cos, fourier_sin
@@ -378,8 +370,8 @@ module m_derived_types
         real(wp), dimension(6) :: tau_e  !< Elastic stresses added to primitive variables if hypoelasticity = True
         real(wp) :: R0  !< Bubble size
         real(wp) :: V0  !< Bubble velocity
-        real(wp) :: p0  !< Bubble size
-        real(wp) :: m0  !< Bubble velocity
+        real(wp) :: p0  !< Bubble pressure
+        real(wp) :: m0  !< Bubble mass
         integer :: hcid  !< Hardcoded initial condition ID
         real(wp) :: cf_val  !< Color function value
         real(wp) :: Y(1:num_species)  !< Species mass fractions
@@ -448,13 +440,20 @@ module m_derived_types
         real(wp) :: wall_column_len      !< Column length [m]; 0 = 0.15 radius
 
         ! Heterogeneous surface reaction    0 = none    1 = enabled
-        integer  :: surface_reaction
-        integer  :: moving_ibm      !< 0 for no moving, 1 for moving, 2 for moving on forced path
-        real(wp) :: v_blow          !< Wall-normal surface blowing speed (burning/transpiring IB surface); 0 = impermeable
-        integer  :: inj_species     !< Injected species index at a blowing surface (chemistry); 0 = mirror ambient
-        real(wp) :: burn_rate_exp   !< Pressure exponent n in v_blow*(p/p_ref)^n (Vieille's law); 0 = constant blowing
+        integer :: surface_reaction
+        integer :: moving_ibm  !< 0 for no moving, 1 for moving, 2 for moving on forced path
+        real(wp) :: v_blow  !< Wall-normal surface blowing speed (burning/transpiring IB surface); 0 = impermeable
+        integer :: inj_species  !< Injected species index at a blowing surface (chemistry); 0 = mirror ambient
+        real(wp) :: burn_rate_exp  !< Pressure exponent n in v_blow*(p/p_ref)^n (Vieille's law); 0 = constant blowing
         real(wp) :: burn_rate_pref  !< Reference pressure p_ref for the pressure-coupled burn rate; 0 = coupling off
-        real(wp) :: mass, moment    !< mass and moment of inertia of object used to compute forces in 2-way coupling
+        integer :: inj_fluid  !< Fluid injected at a blowing surface (no chemistry); 0 = mirror ambient
+        real(wp) :: inj_rho  !< Density of the injected fluid (inj_fluid > 0)
+        real(wp) :: inj_radius  !< Radius of the injection port about inj_center; 0 = the whole surface blows
+        real(wp), dimension(1:3) :: inj_center  !< Port centre, body frame, relative to the centroid
+        integer :: inj_profile  !< Port blowing profile: 0 uniform, 1 parabolic, 2 one-seventh power law (v_blow at the centre)
+        real(wp) :: inj_swirl  !< Swirl speed at the port edge, solid-body rotation about the outward normal (3D)
+        real(wp) :: inj_tau  !< Relaxation time of the port's mass-flow control (ib_flux_wall); 0 = off
+        real(wp) :: mass, moment  !< mass and moment of inertia of object used to compute forces in 2-way coupling
         !> Body-frame second moment about the centroid per unit mass (xx, yy, zz, xy, xz, yz), summed over the body's cells at
         !! set-up, for a moving body without an analytic moment of inertia
         real(wp), dimension(6)   :: inertia_b

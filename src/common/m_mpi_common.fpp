@@ -22,7 +22,7 @@ module m_mpi_common
 
     implicit none
 
-    private :: s_apply_decomposition_policies, s_mpi_halo_transfer
+    private :: s_apply_decomposition_policies, s_mpi_halo_transfer, s_create_mpi_field_subarray
 
     integer, private :: v_size
     $:GPU_DECLARE(create='[v_size]')
@@ -65,7 +65,7 @@ contains
         if (num_beta_vars > num_beta_vars_max) call s_mpi_abort('More Lagrangian beta fields than num_beta_vars_max')
 
 #ifdef MFC_MPI
-        ! Allocating buff_send/recv and. Please note that for the sake of simplicity, both variables are provided sufficient storage
+        ! Allocating buff_send/recv. Please note that for the sake of simplicity, both variables are provided sufficient storage
         ! to hold the largest buffer in the computational domain, twice (one per side of a two-sided exchange).
 
         if (qbmm .and. .not. polytropic) then
@@ -203,16 +203,12 @@ contains
 
         ! Define the view for each variable
         do i = 1, alt_sys
-            call MPI_TYPE_CREATE_SUBARRAY(num_dims, sizes_glb, sizes_loc, start_idx, MPI_ORDER_FORTRAN, mpi_p, &
-                                          & MPI_IO_DATA%view(i), ierr)
-            call MPI_TYPE_COMMIT(MPI_IO_DATA%view(i), ierr)
+            call s_create_mpi_field_subarray(sizes_glb, sizes_loc, start_idx, MPI_IO_DATA%view(i))
         end do
 
         if (bind_qbmm_fields) then
             do i = sys_size + 1, sys_size + 2*nb*nnode
-                call MPI_TYPE_CREATE_SUBARRAY(num_dims, sizes_glb, sizes_loc, start_idx, MPI_ORDER_FORTRAN, mpi_p, &
-                                              & MPI_IO_DATA%view(i), ierr)
-                call MPI_TYPE_COMMIT(MPI_IO_DATA%view(i), ierr)
+                call s_create_mpi_field_subarray(sizes_glb, sizes_loc, start_idx, MPI_IO_DATA%view(i))
             end do
         end if
 
@@ -239,7 +235,7 @@ contains
         integer, dimension(3)                                         :: sf_start_idx
 
 #ifdef MFC_MPI
-        integer :: i, ierr
+        integer :: i
 
         sf_start_idx = (/0, 0, 0/)
 
@@ -259,13 +255,32 @@ contains
 
         ! Define the view for each variable
         do i = 1, sys_size
-            call MPI_TYPE_CREATE_SUBARRAY(num_dims, sizes_loc, sizes_loc, sf_start_idx, MPI_ORDER_FORTRAN, mpi_p, &
-                                          & MPI_IO_DATA%view(i), ierr)
-            call MPI_TYPE_COMMIT(MPI_IO_DATA%view(i), ierr)
+            call s_create_mpi_field_subarray(sizes_loc, sizes_loc, sf_start_idx, MPI_IO_DATA%view(i))
         end do
 #endif
 
     end subroutine s_initialize_mpi_data_ds
+
+    !> File views advance by stored cells; half-precision cells contain two MPI_BYTE values.
+    subroutine s_create_mpi_field_subarray(sizes_glb, sizes_loc, starts, view)
+
+        integer, dimension(num_dims), intent(in) :: sizes_glb, sizes_loc, starts
+        integer, intent(out)                     :: view
+
+#ifdef MFC_MPI
+        integer :: cell_type, ierr
+
+        cell_type = mpi_io_p
+        if (mpi_io_type /= 1) then
+            call MPI_TYPE_CONTIGUOUS(mpi_io_type, mpi_io_p, cell_type, ierr)
+            call MPI_TYPE_COMMIT(cell_type, ierr)
+        end if
+        call MPI_TYPE_CREATE_SUBARRAY(num_dims, sizes_glb, sizes_loc, starts, MPI_ORDER_FORTRAN, cell_type, view, ierr)
+        call MPI_TYPE_COMMIT(view, ierr)
+        if (mpi_io_type /= 1) call MPI_TYPE_FREE(cell_type, ierr)
+#endif
+
+    end subroutine s_create_mpi_field_subarray
 
     !> Gather variable-length real vectors from all MPI ranks onto the root process.
     impure subroutine s_mpi_gather_data(my_vector, counts, gathered_vector, root)
@@ -301,7 +316,7 @@ contains
     end subroutine s_mpi_gather_data
 
     !> Gather per-rank time step wall-clock times onto rank 0 for performance reporting.
-    impure subroutine mpi_bcast_time_step_values(proc_time, time_avg)
+    impure subroutine s_mpi_gather_time_step_values(proc_time, time_avg)
 
         real(wp), dimension(0:num_procs - 1), intent(inout) :: proc_time
         real(wp), intent(inout)                             :: time_avg
@@ -312,7 +327,7 @@ contains
         call MPI_GATHER(time_avg, 1, mpi_p, proc_time(0), 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
 #endif
 
-    end subroutine mpi_bcast_time_step_values
+    end subroutine s_mpi_gather_time_step_values
 
     !> Print a case file error with the prohibited condition and message, then abort execution.
     impure subroutine s_prohibit_abort(condition, message)
@@ -577,7 +592,6 @@ contains
     end subroutine s_mpi_reduce_min
 
     !> Reduce a 2-element variable to its global maximum value with the owning processor rank (MPI_MAXLOC).
-    !> Reduce a local value to its global maximum with location (rank) across all ranks
     impure subroutine s_mpi_reduce_maxloc(var_loc)
 
         real(wp), dimension(2), intent(inout) :: var_loc
@@ -606,7 +620,6 @@ contains
             #:endfor
 
             call MPI_BCAST(patch_icpp(i)%smoothen, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
-            call MPI_BCAST(patch_icpp(i)%non_axis_sym, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
             call MPI_BCAST(patch_icpp(i)%alter_patch(0), num_patches_max, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
 
             #:for VAR in [ 'x_centroid', 'y_centroid', 'z_centroid',           &

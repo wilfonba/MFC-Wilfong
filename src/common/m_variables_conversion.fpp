@@ -192,8 +192,8 @@ contains
 
         real(wp), intent(out) :: rho_K, gamma_K, pi_inf_K, qv_K
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(inout)        :: alpha_rho_K, alpha_K
-            real(wp), optional, dimension(3), intent(in) :: G
+            real(wp), dimension(amd_num_fluids_max), intent(inout)        :: alpha_rho_K, alpha_K
+            real(wp), optional, dimension(amd_num_fluids_max), intent(in) :: G
         #:else
             real(wp), dimension(num_fluids), intent(inout)        :: alpha_rho_K, alpha_K
             real(wp), optional, dimension(num_fluids), intent(in) :: G
@@ -398,8 +398,8 @@ contains
         type(int_bounds_info), dimension(1:3), intent(in)      :: ibounds
 
         #:if USING_AMD and not MFC_CASE_OPTIMIZATION
-            real(wp), dimension(3) :: alpha_K, alpha_rho_K
-            real(wp), dimension(3) :: nRtmp
+            real(wp), dimension(amd_num_fluids_max) :: alpha_K, alpha_rho_K
+            real(wp), dimension(amd_nb_max)         :: nRtmp
         #:else
             real(wp), dimension(num_fluids) :: alpha_K, alpha_rho_K
             real(wp), dimension(nb)         :: nRtmp
@@ -960,9 +960,9 @@ contains
         ! functions, the shear and volume Reynolds numbers and the Weber numbers
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3) :: alpha_rho_K
-            real(wp), dimension(3) :: alpha_K
-            real(wp), dimension(3) :: vel_K
+            real(wp), dimension(amd_num_fluids_max) :: alpha_rho_K
+            real(wp), dimension(amd_num_fluids_max) :: alpha_K
+            real(wp), dimension(num_dims_max)       :: vel_K
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho_K
             real(wp), dimension(num_fluids) :: alpha_K
@@ -980,7 +980,8 @@ contains
         real(wp)                             :: G_K
         real(wp)                             :: blkmod1_K, blkmod2_K, K_K
         real(wp)                             :: T_K, mix_mol_weight, R_gas
-        integer                              :: i, j, k, l  !< Generic loop iterators
+        real(wp)                             :: alpha_i, alpha_rho_i, e_i  !< 6-eq phase scalars
+        integer                              :: i, j, k, l                 !< Generic loop iterators
 
         is1b = is1%beg; is1e = is1%end
         is2b = is2%beg; is2e = is2%end
@@ -991,8 +992,8 @@ contains
         ! Computing the flux variables from the primitive variables, without accounting for the contribution of either viscosity or
         ! capillarity
         $:GPU_PARALLEL_LOOP(collapse=3, privateArrays='[alpha_rho_K, vel_K, alpha_K, Re_K, Y_K]', private='[rho_K, vel_K_sum, &
-                            & pres_K, E_K, gamma_K, pi_inf_K, qv_K, G_K, blkmod1_K, blkmod2_K, K_K, T_K, mix_mol_weight, R_gas]', &
-                            & copyin='[dir_idx_in, dir_flg_in, hll_u_interface_in]')
+                            & pres_K, E_K, gamma_K, pi_inf_K, qv_K, G_K, blkmod1_K, blkmod2_K, K_K, T_K, mix_mol_weight, R_gas, &
+                            & alpha_i, alpha_rho_i, e_i]', copyin='[dir_idx_in, dir_flg_in, hll_u_interface_in]')
         do l = is3b, is3e
             do k = is2b, is2e
                 do j = is1b, is1e
@@ -1059,6 +1060,17 @@ contains
 
                     ! energy flux, u(E+p)
                     FK_vf(j, k, l, eqn_idx%E) = vel_K(dir_idx_in(1))*(E_K + pres_K)
+
+                    ! 6-eq phase internal energy fluxes, u (alpha_i (Gamma_i p + Pi_i) + alpha_rho_i qv_i)
+                    if (model_eqns == model_eqns_6eq) then
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do i = 1, num_fluids
+                            alpha_i = alpha_K(i)
+                            alpha_rho_i = alpha_rho_K(i)
+                            call s_phase_internal_energy(pres_K, alpha_i, alpha_rho_i, i, e_i)
+                            FK_vf(j, k, l, eqn_idx%int_en%beg + i - 1) = vel_K(dir_idx_in(1))*e_i
+                        end do
+                    end if
 
                     ! Species advection Flux, \rho*u*Y
                     if (chemistry) then
@@ -1135,7 +1147,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(in) :: q_vf
         integer, intent(in)                                 :: k, l, r
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(out) :: alpha_rho_K, alpha_K
+            real(wp), dimension(amd_num_fluids_max), intent(out) :: alpha_rho_K, alpha_K
         #:else
             real(wp), dimension(num_fluids), intent(out) :: alpha_rho_K, alpha_K
         #:endif
@@ -1201,7 +1213,7 @@ contains
         $:GPU_ROUTINE(function_name='s_compute_energy', parallelism='[seq]', cray_inline=True)
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha_rho_K, alpha_K
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha_rho_K, alpha_K
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha_rho_K, alpha_K
         #:endif

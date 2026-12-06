@@ -9,14 +9,14 @@
 !> @brief AMR flux registers: per-RK-stage refluxing at the coarse/fine block boundary. Depends only on m_derived_types,
 !! m_global_parameters and the flux modules so m_rhs (capture) and m_time_steppers (apply) can use it without cycles. creg is
 !! indexed 0-based relative to the rank's block intersection; freg 0-based local fine (children of coarse cell t are 2*t, 2*t+1).
-!! The slot dimension grows on demand (s_amr_reg_reserve). The captured flux is the advective flux of flux_rsx_vf plus the viscous,
-!! capillary, species-diffusion and conduction fluxes of flux_src_rsx_vf. With adv_src_mode_vel_iface a last channel (amr_reg_u)
+!! The slot dimension grows on demand (s_amr_reg_reserve). The captured flux is the advective flux of flux_rs_vf plus the viscous,
+!! capillary, species-diffusion and conduction fluxes of flux_src_rs_vf. With adv_src_mode_vel_iface a last channel (amr_reg_u)
 !! holds the interface velocity, so the volume fractions' reflux also corrects their alpha*div(u) source (s_amr_apply_reflux).
 module m_amr_registers
 
     use m_derived_types
     use m_global_parameters
-    use m_riemann_state, only: flux_rsx_vf, flux_src_rsx_vf
+    use m_riemann_state, only: flux_rs_vf, flux_src_rs_vf
     use m_surface_tension, only: f_capillary_face_mom
     use m_phase_timing, only: s_mem_note, MEM_REG, s_mem_note_reg_slot
     use m_eos, only: s_compute_mixture_coefficients, f_pressure, s_phase_bulk_modulus
@@ -51,7 +51,7 @@ module m_amr_registers
     !! each fluid's interface alpha (adv_src_mode_alpha_iface, HLL Method 1, num_fluids channels; amr_reg_amode).
     integer :: amr_nreg = 0, amr_reg_u = 0
     !> With surface tension, channels amr_reg_st:amr_reg_st+num_dims-1 hold the capillary momentum flux alone (not the viscous flux
-    !! that shares flux_src_rsx_vf) and the next one a weight (s_amr_cap_spread_d*).
+    !! that shares flux_src_rs_vf) and the next one a weight (s_amr_cap_spread_d*).
     integer :: amr_reg_st = 0
     logical :: amr_reg_amode = .false.
     integer :: rc(3), rf(3)  !< coarse / fine transverse extents (creg is 0:rc-1, freg is 0:rf)
@@ -64,6 +64,7 @@ module m_amr_registers
     !! per-call table; sets 1:3 are the coarse per-direction tables (s_amr_coarse_tables). bmax(:, set) holds each set's caps.
     integer, allocatable :: bcap(:,:,:)
     integer              :: bmax(2,0:3) = 0
+    integer              :: bcap_hi = 0  !< highest set-0 slot written since its last reset
     $:GPU_DECLARE(create='[bcap]')
 
     !> Per-slot reflux apply tables, built with the coarse capture tables. aint rows: 1:2 outside coarse-cell index in the face dim
@@ -380,13 +381,14 @@ contains
         bcap(:,sreg, set) = [blo(id) - 1, bhi(id), blo(ta), blo(tb), wlo(ta) - blo(ta), whi(ta) - blo(ta), wlo(tb) - blo(tb), &
              & whi(tb) - blo(tb), merge(1, 0, clo), merge(1, 0, chi), 1]
         bmax(:,set) = max(bmax(:,set), bcap(6:8:2,sreg, set))
+        if (set == 0) bcap_hi = max(bcap_hi, sreg)
 
     end subroutine s_amr_capture_slot
 
     !> Batched boundary-flux capture: reg(id)%lo/hi(eq + doff, t1, t2, slot) [+=/=] cf * flux(eq) over each slot's window (bcap rows
-    !! 5:8) for eq in [eqb:eqe]; reg is freg (fine) or creg. acc selects accumulate vs overwrite; advective selects flux_rsx_vf vs
-    !! flux_src_rsx_vf, except that the capillary channels (amr_reg_st:) take the capillary flux alone (f_capillary_face_mom), not
-    !! flux_src_rsx_vf's viscous + capillary sum. Inactive slots and out-of-window cells are cycled.
+    !! 5:8) for eq in [eqb:eqe]; reg is freg (fine) or creg. acc selects accumulate vs overwrite; advective selects flux_rs_vf vs
+    !! flux_src_rs_vf, except that the capillary channels (amr_reg_st:) take the capillary flux alone (f_capillary_face_mom), not
+    !! flux_src_rs_vf's viscous + capillary sum. Inactive slots and out-of-window cells are cycled.
     impure subroutine s_amr_capture_batch(set, nb, id, fine, advective, cf, acc, maxt1, maxt2, eqb, eqe, doff)
 
         integer, intent(in)  :: set, nb, id, maxt1, maxt2, eqb, eqe, doff
@@ -416,15 +418,15 @@ contains
                             j1 = i1; j2 = i2; j3 = bcap(2, slot, set)
                         end select
                         ! Reads stay inside the face gates: an unowned face's index can lie a block width outside this rank's
-                        ! flux_rsx_vf bounds (hidden at np=1, where both faces are owned).
+                        ! flux_rs_vf bounds (hidden at np=1, where both faces are owned).
                         #:for SIDE, GATE, IX in [('lo', 9, 'i'), ('hi', 10, 'j')]
                             if (bcap(${GATE}$, slot, set) == 1) then
                                 if (advective) then
-                                    v = flux_rsx_vf(${IX}$1, ${IX}$2, ${IX}$3, eq)
+                                    v = flux_rs_vf(${IX}$1, ${IX}$2, ${IX}$3, eq)
                                 else if (icap > 0 .and. eq + doff >= icap .and. eq + doff < icap + num_dims) then
                                     v = f_capillary_face_mom(id, ${IX}$1, ${IX}$2, ${IX}$3, eq - eqn_idx%mom%beg + 1)
                                 else
-                                    v = flux_src_rsx_vf(${IX}$1, ${IX}$2, ${IX}$3, eq)
+                                    v = flux_src_rs_vf(${IX}$1, ${IX}$2, ${IX}$3, eq)
                                 end if
                                 if (fine) then
                                     freg(id)%${SIDE}$(eq + doff, t1, t2, slot) = merge(freg(id)%${SIDE}$(eq + doff, t1, t2, &
@@ -481,8 +483,8 @@ contains
             if (.not. (viscous .or. surface_tension)) call s_amr_capture_batch(set, nb, id, fine, .false., cf, .true., m1, m2, &
                 & eqn_idx%E, eqn_idx%E, 0)
         end if
-        if (set == 0) then
-            bcap(11,:,0) = 0; bmax(:,0) = 0
+        if (set == 0) then  ! up to the high-water slot: the table spans amr_max_blocks, which grows with the run
+            bcap(11,1:bcap_hi,0) = 0; bmax(:,0) = 0; bcap_hi = 0
         end if
 
     end subroutine s_amr_capture_total
@@ -744,6 +746,9 @@ contains
                                                                  & f20 + dd2, k) + cv
                                                         end do
                                                     end do
+                                                    ! the cell's capillary momentum correction, for its energy work
+                                                    creg(${D}$)%${S}$(icap + i, c1, c2, k) = w*freg(${D}$)%${S}$(icap + i, f1, &
+                                                         & f2, k)
                                                 end do
                                             end if
                                         end if
@@ -769,12 +774,12 @@ contains
             type(scalar_field), dimension(sys_size), intent(in)    :: q_src
             integer                                                :: eq, c1, c2, c1w, c2w, k, gmax1, gmax2
             integer                                                :: f10, f20, dd1, dd2, nch, rr, dd1_hi, dd2_hi, side
-            integer                                                :: i2, i3, iu, ab, ae, ib, ie, ic, f, oo(3), ich
+            integer                                                :: i2, i3, iu, ab, ae, ib, ie, ic, f, oo(3), ich, icw
             logical                                                :: dta, dtb, ext, usrc, altss, amode
             real(wp)                                               :: fb, du, cu, sc, ke, en, rh
 
             #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-                real(wp), dimension(3) :: arho, alf
+                real(wp), dimension(amd_num_fluids_max) :: arho, alf
             #:else
                 real(wp), dimension(num_fluids) :: arho, alf
             #:endif
@@ -790,10 +795,11 @@ contains
             gmax1 = a_m(1, ${D}$); gmax2 = a_m(2, ${D}$)
             if (amr_reg_st > 0) call s_amr_cap_spread_d${D}$(1, amr_reg_n, .true., [0, 0, 0, 0], [.true., .true.])
             call s_amr_usrc_ranges(iu, ab, ae, ib, ie, ic, ext); altss = alt_soundspeed; amode = amr_reg_amode
+            icw = amr_reg_st
             ! separate launches: one block's high outside cell can be another's low outside cell
             do side = 0, 1
                 $:GPU_PARALLEL_LOOP(collapse=4, private='[c1, c2, f10, f20, dd1, dd2, fb, du, cu, sc, ke, en, rh, f, oo, usrc, &
-                                    & arho, alf, i2, i3, ich]', firstprivate='[iu, ab, ae, ib, ie, ic, ext, altss, amode]')
+                                    & arho, alf, i2, i3, ich]', firstprivate='[iu, ab, ae, ib, ie, ic, ext, altss, amode, icw]')
                 do k = 1, amr_reg_n
                     do c2w = 0, gmax2
                         do c1w = 0, gmax1
@@ -820,6 +826,18 @@ contains
                                 end do
                                 fb = fb/real(nch, wp)
                                 oo(${D}$) = aint(1 + side, k, ${D}$); oo(${TA}$) = i2; oo(${TB}$) = i3
+                                if (icw > 0 .and. eq == eqn_idx%E) then
+                                    ! capillary work of the momentum correction at the cell velocity (s_compute_capillary_work)
+                                    rh = 0._wp
+                                    do f = eqn_idx%cont%beg, eqn_idx%cont%end
+                                        rh = rh + q_src(f)%sf(oo(1), oo(2), oo(3))
+                                    end do
+                                    do f = 0, num_dims - 1
+                                        fb = fb + q_src(eqn_idx%mom%beg + f)%sf(oo(1), oo(2), oo(3))/max(rh, &
+                                                        & sgm_eps)*merge(creg(${D}$)%lo(icw + f, c1, c2, k), &
+                                                        & creg(${D}$)%hi(icw + f, c1, c2, k), side == 0)
+                                    end do
+                                end if
                                 if (usrc) then
                                     ! du sums the nch fine face velocities; fb absorbs s*(du/nch - u_coarse), s the coefficient
                                     ! of the face velocity in eq's rhs at the outside cell, so one update carries both
@@ -908,12 +926,12 @@ contains
         integer, intent(in) :: islot, rr, olo(3), ohi(3), glo(3), ghi(3), woff(3)
         real(wp), intent(in) :: dtl, w_lo(3), w_hi(3), mlo(3), mhi(3)
         integer :: eq, g1, g2, f10, f20, dd1, dd2, nch, dd1_hi, dd2_hi, ol, oh, wa, wb, gla, gha, glb, ghb, iu, ab, ae, ib, ie, &
-            & ic, f, ich
+            & ic, f, ich, icw
         logical  :: dta, dtb, ext, usrc, altss, amode
         real(wp) :: fb, wl, wh, ml, mh, du, cu, sc, mm, ke_lo, ke_hi, en_lo, en_hi, un_lo, un_hi
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3) :: ar_lo, ar_hi, al_lo, al_hi
+            real(wp), dimension(amd_num_fluids_max) :: ar_lo, ar_hi, al_lo, al_hi
         #:else
             real(wp), dimension(num_fluids) :: ar_lo, ar_hi, al_lo, al_hi
         #:endif
@@ -924,6 +942,7 @@ contains
         ! fails on a runtime side loop with side-indexed private arrays ("Subtree parent problem").
 
         call s_amr_usrc_ranges(iu, ab, ae, ib, ie, ic, ext); altss = alt_soundspeed; amode = amr_reg_amode
+        icw = amr_reg_st
         #:for D, TA, TB, IDX in [(1, 2, 3, 'ol, wa + g1, wb + g2'), (2, 1, 3, 'wa + g1, ol, wb + g2'), (3, 1, 2, &
                                   & 'wa + g1, wb + g2, ol')]
             if (amr_dim(${D}$) .and. (w_lo(${D}$) /= 0._wp .or. w_hi(${D}$) /= 0._wp)) then
@@ -933,7 +952,7 @@ contains
                 ol = olo(${D}$); oh = ohi(${D}$); wl = w_lo(${D}$); wh = w_hi(${D}$); ml = mlo(${D}$); mh = mhi(${D}$)
                 $:GPU_PARALLEL_LOOP(collapse=2, private='[eq, f10, f20, dd1, dd2, fb, du, cu, sc, mm, usrc, f, ich, ke_lo, ke_hi, &
                                     & en_lo, en_hi, un_lo, un_hi, ar_lo, ar_hi, al_lo, al_hi]', firstprivate='[iu, ab, ae, ib, &
-                                    & ie, ic, ext, altss, amode]')
+                                    & ie, ic, ext, altss, amode, icw]')
                 do g2 = glb, ghb
                     do g1 = gla, gha
                         f10 = 0; if (dta) f10 = rr*g1
@@ -966,6 +985,17 @@ contains
                                         end do
                                     end do
                                     fb = fb/real(nch, wp)
+                                    if (icw > 0 .and. eq == eqn_idx%E) then
+                                        ! capillary work of the momentum correction at the cell velocity
+                                        mm = 0._wp
+                                        do f = eqn_idx%cont%beg, eqn_idx%cont%end
+                                            mm = mm + q(f)%sf(${IDX.replace('ol', O)}$)
+                                        end do
+                                        do f = 0, num_dims - 1
+                                            fb = fb + q(eqn_idx%mom%beg + f)%sf(${IDX.replace('ol', O)}$)/max(mm, &
+                                                        & sgm_eps)*creg(${D}$)%${S}$(icw + f, g1, g2, islot)
+                                        end do
+                                    end if
                                     if (usrc) then
                                         cu = creg(${D}$)%${S}$(ich, g1, g2, islot)
                                         if (ext .and. amode) then
@@ -1017,7 +1047,7 @@ contains
         $:GPU_ROUTINE(function_name='f_amr_usrc_coef', parallelism='[seq]', cray_inline=True)
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: arho, alf
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: arho, alf
         #:else
             real(wp), dimension(num_fluids), intent(in) :: arho, alf
         #:endif

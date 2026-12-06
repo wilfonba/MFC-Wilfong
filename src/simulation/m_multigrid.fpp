@@ -62,10 +62,10 @@ contains
 
         real(wp), dimension(0:,0:,0:), intent(in)    :: b
         real(wp), dimension(0:,0:,0:), intent(inout) :: x
-        integer, intent(out)                            :: iters
-        real(wp), intent(out)                           :: res
-        real(wp)                                        :: bnorm, rnorm, rtol, rz, rz_new, zq, dq, alpha, beta, r0
-        integer                                         :: it, j, k, l
+        integer, intent(out)                         :: iters
+        real(wp), intent(out)                        :: res
+        real(wp)                                     :: bnorm, rnorm, rtol, rz, rz_new, zq, dq, alpha, beta, r0
+        integer                                      :: it, j, k, l
 
         iters = 0
         res = 0._wp
@@ -145,7 +145,7 @@ contains
     subroutine s_set_dir(v)
 
         real(wp), dimension(0:,0:,0:), intent(in) :: v
-        integer                                      :: j, k, l
+        integer                                   :: j, k, l
 
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
         do l = 0, p
@@ -215,8 +215,8 @@ contains
     impure function f_dot(a, b) result(res)
 
         real(wp), dimension(0:,0:,0:), intent(in) :: a, b
-        real(wp)                                     :: res, loc
-        integer                                      :: j, k, l
+        real(wp)                                  :: res, loc
+        integer                                   :: j, k, l
 
         loc = 0._wp
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', reduction='[[loc]]', reductionOp='[+]')
@@ -238,8 +238,8 @@ contains
     impure function f_dot_dir(a) result(res)
 
         real(wp), dimension(0:,0:,0:), intent(in) :: a
-        real(wp)                                     :: res, loc
-        integer                                      :: j, k, l
+        real(wp)                                  :: res, loc
+        integer                                   :: j, k, l
 
         loc = 0._wp
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', reduction='[[loc]]', reductionOp='[+]')
@@ -305,9 +305,9 @@ contains
         real(wp), dimension(-1:,0:,0:), intent(in) :: cx
         real(wp), dimension(0:,-1:,0:), intent(in) :: cy
         real(wp), dimension(0:,0:,-1:), intent(in) :: cz
-        integer                                       :: lv, nx, ny, nz, nx_c, ny_c, nz_c, j, k, l, a, b, c
-        integer                                       :: gx, gy, gz, j_f, k_f, l_f, j_lo, j_hi, k_lo, k_hi, l_lo, l_hi
-        real(wp)                                      :: sum_diag, sum_cond_x, sum_cond_y, sum_cond_z
+        integer                                    :: lv, nx, ny, nz, nx_c, ny_c, nz_c, j, k, l, a, b, c
+        integer                                    :: gx, gy, gz, j_f, k_f, l_f, j_lo, j_hi, k_lo, k_hi, l_lo, l_hi
+        real(wp)                                   :: sum_diag, sum_cond_x, sum_cond_y, sum_cond_z
 
         gx = mg_ghost_x
         gy = mg_ghost_y

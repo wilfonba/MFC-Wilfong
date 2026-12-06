@@ -366,12 +366,24 @@ jobs:
             /bin/bash mfc.sh test -v --dry-run -j $(nproc) $MFC_NVHPC_TEST_FLAGS
           '
 
+      # Compile-only: these lanes never run the suite, so build two variants rather than every
+      # binary it runs (plain `test --dry-run --test-all` built 4-5 simulation variants per job,
+      # ~25-30 min each at -j 2). `mfc.sh build -i` requires --case-optimization, so the two
+      # variants are picked as test cases. The base build and a
+      # chemistry build with a surface mechanism (generated m_thermochem/m_surface_thermochem)
+      # compile every source file. The other variants differ only in a Fypp constant
+      # (any_state_dependent_eos, whose code the base build parses but eliminates) or in the
+      # generated mechanism; the cluster lanes, which run the suite, still build them.
       - name: Build (NVHPC GPU)
         if:   matrix.nvhpc && startsWith(matrix.target, 'gpu-')
         run: |
           docker exec nvhpc bash -c '
+            set -e
             source /etc/nvhpc-env.sh
-            /bin/bash mfc.sh test -v --dry-run -j 2 --test-all --gpu ${{ matrix.target == 'gpu-acc' && 'acc' || 'mp' }}
+            # 8EAC3DA7: 1D -> 1 Fluid(s) -> Viscous (base build)
+            # F52F0D4C: 2D -> Example -> ibm_reacting_surface (gas + surface mechanism)
+            /bin/bash mfc.sh test -v --dry-run -j 2 --test-all --gpu ${{ matrix.target == 'gpu-acc' && 'acc' || 'mp' }} \
+              --only 8EAC3DA7 F52F0D4C
           '
 
       # Case-optimized build guard.
@@ -483,7 +495,7 @@ jobs:
         # (gpuParallelization.md). Scans the built binaries' device code on the login node: no GPU, under a minute.
         if:   ${{ !cancelled() && matrix.cluster == 'frontier_amd' && steps.build.outcome == 'success' }}
         run:  |
-          . ./mfc.sh load -c famd -m g
+          . ./mfc.sh load -c f -m g
           python3 .github/scripts/check-device-allocs.py --allowlist .github/scripts/device-alloc-allowlist.txt build/install
 
       - name: Cancel SLURM Jobs
@@ -608,7 +620,7 @@ jobs:
         # As in the self job, for the case-optimized builds.
         if:   ${{ !cancelled() && matrix.cluster == 'frontier_amd' && steps.prebuild.outcome == 'success' }}
         run:  |
-          . ./mfc.sh load -c famd -m g
+          . ./mfc.sh load -c f -m g
           python3 .github/scripts/check-device-allocs.py --allowlist .github/scripts/device-alloc-allowlist.txt build/install
 
       - name: Cancel SLURM Jobs

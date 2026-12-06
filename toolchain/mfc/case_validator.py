@@ -784,8 +784,18 @@ class CaseValidator:
 
             # 3D cylindrical
             if p is not None and p > 0:
-                self.prohibit(bc_z_beg is not None and bc_z_beg not in [-1, -2], "bc_z%beg must be -1 (periodic) or -2 (reflective) for 3D cylindrical coordinates")
-                self.prohibit(bc_z_end is not None and bc_z_end not in [-1, -2], "bc_z%end must be -1 (periodic) or -2 (reflective) for 3D cylindrical coordinates")
+                # s_axis and the azimuthal filter take the partner cell at theta + pi, so theta must be a full periodic turn and r must start at the axis (#2591)
+                self.prohibit(bc_z_beg != -1 or bc_z_end != -1, "bc_z%beg and bc_z%end must be -1 (periodic) for 3D cylindrical coordinates")
+                z_beg = self.get("z_domain%beg")
+                z_end = self.get("z_domain%end")
+                y_beg = self.get("y_domain%beg")
+                if self._is_numeric(z_beg) and self._is_numeric(z_end):
+                    self.prohibit(
+                        not (math.isclose(z_beg, 0.0, abs_tol=1e-6) and math.isclose(z_end, 2 * math.pi, rel_tol=1e-3)),
+                        "z_domain must be [0, 2*pi] for 3D cylindrical coordinates",
+                    )
+                if self._is_numeric(y_beg):
+                    self.prohibit(not math.isclose(y_beg, 0.0, abs_tol=1e-12), "y_domain%beg must be 0 (the axis) for 3D cylindrical coordinates; annular domains are not supported")
 
     def check_bubbles_euler(self):
         """Checks constraints on bubble parameters"""
@@ -1016,7 +1026,7 @@ class CaseValidator:
         )
         self.prohibit(not ib and num_ibs > 0, "num_ibs is set, but ib is not enabled")
         self.prohibit(ib_state_wrt and not ib, "ib_state_wrt requires ib to be enabled")
-        ib_force_wrt = self.get("ib_force_wrt", False)
+        ib_force_wrt = self.get("ib_force_wrt", "F") == "T"
         self.prohibit(ib_force_wrt and not ib, "ib_force_wrt requires ib to be enabled")
         ib_surface_wrt = self.get("ib_surface_wrt", "F") == "T"
         self.prohibit(ib_surface_wrt and not (ib and self.get("chemistry", "F") == "T"), "ib_surface_wrt requires ib and chemistry")
@@ -1033,6 +1043,12 @@ class CaseValidator:
         # The face sums are Cartesian; a moving body also books the cells it sweeps (s_add_swept_cells, no amr)
         self.prohibit(ib and (ib_heat_wrt or lumped) and self.get("cyl_coord", "F") == "T", "ib_heat_wrt and thermal_bc = 3 require Cartesian coordinates")
         self.prohibit(ib and ib_heat_wrt and moving and self.get("amr", "F") == "T", "ib_heat_wrt with a moving immersed boundary is not supported with amr")
+
+        # Body geometry, image points and the force/volume/inertia sums are Cartesian (#2592)
+        cyl_coord = self.get("cyl_coord", "F") == "T"
+        self.prohibit(ib and cyl_coord and (self.get("p", 0) or 0) > 0, "ib does not support 3D cylindrical coordinates")
+        self.prohibit(ib_force_wrt and cyl_coord, "ib_force_wrt requires Cartesian coordinates")
+        self.prohibit(ib and moving and cyl_coord, "moving immersed boundaries require Cartesian coordinates")
 
         p = self.get("p", 0)
         for i in range(1, (num_ibs or 0) + 1):
@@ -1084,6 +1100,38 @@ class CaseValidator:
                 self.prohibit(
                     twall < t_min or twall > t_max,
                     f"patch_ib({i})%Twall must be within [{t_min:g}, {t_max:g}] K when thermal_bc = 1 or 3",
+                )
+
+            # Injection of a chosen fluid without chemistry: the ghost cells of the port hold that fluid at inj_rho with the
+            # image-point pressure (a subsonic inflow); the 5- and 6-equation ghost fills support it. A port profile or swirl needs
+            # a port (inj_radius), and swirl a third dimension to turn in.
+            v_blow = self.get(f"patch_ib({i})%v_blow", 0.0) or 0.0
+            inj_fluid = self.get(f"patch_ib({i})%inj_fluid", 0) or 0
+            inj_radius = self.get(f"patch_ib({i})%inj_radius", 0.0) or 0.0
+            self.prohibit(inj_radius < 0, f"patch_ib({i})%inj_radius must be >= 0")
+            self.prohibit(inj_radius > 0 and v_blow <= 0, f"patch_ib({i})%inj_radius > 0 requires v_blow > 0")
+            inj_center = [self.get(f"patch_ib({i})%inj_center({k})", 0.0) or 0.0 for k in (1, 2, 3)]
+            self.prohibit(
+                inj_radius > 0 and not any(inj_center),
+                f"patch_ib({i})%inj_radius > 0 requires a nonzero inj_center: the port axis runs from the centroid through it",
+            )
+            inj_profile = self.get(f"patch_ib({i})%inj_profile", 0) or 0
+            inj_swirl = self.get(f"patch_ib({i})%inj_swirl", 0.0) or 0.0
+            self.prohibit(inj_profile not in (0, 1, 2), f"patch_ib({i})%inj_profile must be 0, 1 or 2")
+            self.prohibit(inj_profile != 0 and inj_radius <= 0, f"patch_ib({i})%inj_profile requires inj_radius > 0")
+            self.prohibit(inj_swirl != 0 and inj_radius <= 0, f"patch_ib({i})%inj_swirl requires inj_radius > 0")
+            self.prohibit(inj_swirl != 0 and (self.get("p") or 0) == 0, f"patch_ib({i})%inj_swirl requires a 3D case")
+            if inj_fluid != 0:
+                pre = f"patch_ib({i})%inj_fluid"
+                self.prohibit(not 1 <= inj_fluid <= (self.get("num_fluids") or 1), f"{pre} must be in [1, num_fluids]")
+                self.prohibit(chemistry, f"{pre} is not supported with chemistry; use inj_species")
+                self.prohibit((self.get("model_eqns") or 2) not in (2, 3), f"{pre} requires model_eqns = 2 or 3")
+                self.prohibit(v_blow <= 0, f"{pre} requires v_blow > 0")
+                self.prohibit((self.get(f"patch_ib({i})%inj_rho", 0.0) or 0.0) <= 0, f"{pre} requires inj_rho > 0")
+                self.prohibit(thermal_bc != 0, f"{pre} cannot be combined with thermal_bc /= 0")
+                self.prohibit(
+                    any(self.get(k, "F") == "T" for k in ("bubbles_euler", "surface_tension", "hypoelasticity", "mhd")),
+                    f"{pre} is not supported with bubbles_euler, surface_tension, hypoelasticity or mhd",
                 )
 
             self.prohibit(thermal_bc == 2 and surface_reaction != 1, f"patch_ib({i})%thermal_bc = 2 requires surface_reaction = 1")
@@ -1150,19 +1198,30 @@ class CaseValidator:
             self.prohibit(kin_model == 2 and (self.get(f"patch_ib({i})%kin_smooth", 0) or 0) <= 0, f"patch_ib({i})%kin_smooth must be > 0 when kin_model = 2")
             self.prohibit(kin_model == 2 and (self.get(f"patch_ib({i})%kin_theta0", 0) or 0) <= 0, f"patch_ib({i})%kin_theta0 must be > 0 when kin_model = 2")
         ib_flux_wall = self.get("ib_flux_wall", "F") == "T"
-        self.prohibit(ib_flux_wall and not (ib and self.get("chemistry", "F") == "T"), "ib_flux_wall requires ib and chemistry")
+        chem = self.get("chemistry", "F") == "T"
+        self.prohibit(ib_flux_wall and not ib, "ib_flux_wall requires ib")
         self.prohibit(ib_flux_wall and self.get("igr", "F") == "T", "ib_flux_wall is not supported with igr")
         self.prohibit(ib_flux_wall and self.get("model_eqns", 2) != 2, "ib_flux_wall requires model_eqns = 2")
-        self.prohibit(ib_flux_wall and self.get("num_fluids", 1) != 1, "ib_flux_wall requires num_fluids = 1")
+        self.prohibit(ib_flux_wall and chem and self.get("num_fluids", 1) != 1, "ib_flux_wall with chemistry requires num_fluids = 1")
+        self.prohibit(
+            ib_flux_wall and any(self.get(k, "F") == "T" for k in ("bubbles_euler", "surface_tension", "mhd")),
+            "ib_flux_wall is not supported with bubbles_euler, surface_tension or mhd",
+        )
         self.prohibit(ib_flux_wall and self.get("riemann_solver", 2) != 2, "ib_flux_wall requires riemann_solver = 2 (HLLC)")
         self.prohibit(ib_flux_wall and self.get("cyl_coord", "F") == "T", "ib_flux_wall requires Cartesian coordinates")
         self.prohibit(ib_flux_wall and num_particle_clouds > 0, "ib_flux_wall is not supported with particle clouds")
         bodies = range(1, (num_ibs or 0) + 1)
         reacting = [i for i in bodies if (self.get(f"patch_ib({i})%surface_reaction", 0) or 0) == 1]
         blows = {i: (self.get(f"patch_ib({i})%v_blow", 0.0) or 0.0) > 0 or (self.get(f"patch_ib({i})%inj_species", 0) or 0) > 0 for i in bodies}
-        # An inert body takes part only if it is no-slip and not blowing; otherwise it keeps the ghost-state wall
-        walls = [i for i in bodies if i in reacting or (self.get(f"patch_ib({i})%slip", "F") != "T" and not blows[i])]
-        self.prohibit(ib_flux_wall and not walls, "ib_flux_wall requires a patch_ib with surface_reaction = 1, or a no-slip, non-blowing one")
+        # An inert body takes part where it is no-slip and not blowing (off a port), and, without chemistry, at an injected fluid's
+        # port; the rest keeps the ghost-state wall
+        ported = {i: (self.get(f"patch_ib({i})%inj_radius", 0.0) or 0.0) > 0 for i in bodies}
+        injects = {i: not chem and (self.get(f"patch_ib({i})%inj_fluid", 0) or 0) > 0 for i in bodies}
+        walls = [i for i in bodies if i in reacting or injects[i] or (self.get(f"patch_ib({i})%slip", "F") != "T" and (not blows[i] or ported[i]))]
+        self.prohibit(
+            ib_flux_wall and not walls,
+            "ib_flux_wall requires a patch_ib with surface_reaction = 1, a no-slip one not blowing over its whole surface, or one with inj_fluid",
+        )
         # The wall area per face is set once at setup, so a moving body of any kind would leave stale or missing wall faces
         moving_any = any((self.get(f"patch_ib({i})%moving_ibm", 0) or 0) != 0 for i in bodies)
         self.prohibit(ib_flux_wall and moving_any, "ib_flux_wall requires every immersed boundary to be fixed (moving_ibm = 0)")
@@ -1171,6 +1230,12 @@ class CaseValidator:
         self.prohibit(ib_flux_wall and self.get("amr", "F") == "T", "ib_flux_wall is not supported with amr (#2230)")
         for i in reacting:
             self.prohibit(ib_flux_wall and blows[i], f"ib_flux_wall: reacting patch_ib({i}) cannot also blow (v_blow, inj_species)")
+        # The port's mass-flow control measures the flux-wall port faces and scales the injected fluid's blowing speed
+        for i in bodies:
+            inj_tau = self.get(f"patch_ib({i})%inj_tau", 0.0) or 0.0
+            self.prohibit(inj_tau < 0, f"patch_ib({i})%inj_tau must be >= 0")
+            self.prohibit(inj_tau > 0 and not ib_flux_wall, f"patch_ib({i})%inj_tau requires ib_flux_wall")
+            self.prohibit(inj_tau > 0 and not injects[i], f"patch_ib({i})%inj_tau requires inj_fluid > 0 (without chemistry)")
         self.prohibit(many_ib_patch_parallelism and not ib, "many_ib_patch_parallelism requires ib to be enabled")
         ib_second_order_vel = self.get("ib_second_order_vel", "F") == "T"
         friction_eps = self.get("ib_friction_slip_eps")
@@ -1213,8 +1278,7 @@ class CaseValidator:
         self.prohibit(ib_slip_ccst and self.get("chemistry", "F") == "T", "ib_slip_ccst is not supported with chemistry")
         self.prohibit(ib_slip_ccst and self.get("bubbles_euler", "F") == "T", "ib_slip_ccst is not supported with bubbles_euler")
         self.prohibit(ib_slip_ccst and ib_second_order_vel, "ib_slip_ccst sets the slip ghost velocity itself; it does not combine with ib_second_order_vel")
-        blowing = any((self.get(f"patch_ib({i})%v_blow", 0.0) or 0.0) > 0 for i in range(1, (num_ibs or 0) + 1))
-        self.prohibit(ib_slip_ccst and blowing, "ib_slip_ccst does not combine with a blowing patch_ib (v_blow)")
+        # A blowing ghost point keeps the plain slip state (m_ibm), so ib_slip_ccst applies to the rest of every slip wall
 
         for i in range(1, num_particle_clouds + 1):
             n = self.get("n", 0)
@@ -1639,6 +1703,7 @@ class CaseValidator:
             "relativity assumes an ideal gas; fluid_pp(1)%pi_inf must be 0",
         )
         self.prohibit(Bx0 is not None and not mhd, "Bx0 must not be set if MHD is not enabled")
+        self.prohibit(mhd and self.get("cyl_coord", "F") == "T", "MHD does not support cylindrical coordinates: the B-field geometric terms and axis treatment are missing (#2590)")
         self.prohibit(mhd and n is not None and n == 0 and Bx0 is None, "Bx0 must be set in 1D MHD simulations")
         self.prohibit(mhd and n is not None and n > 0 and Bx0 is not None, "Bx0 must not be set in 2D/3D MHD simulations")
 
@@ -1793,6 +1858,13 @@ class CaseValidator:
         for name in self._characteristic_bcs():
             self.prohibit(True, f"Characteristic boundary condition {name} is not compatible with recon_type = 2 (MUSCL)")
 
+        # MUSCL slopes ignore the grid spacing, so the half-width axis cell of the 2D axisymmetric grid gets a wrong slope
+        # (axis-cell rates off by 12.5% on a linear u_r, at any resolution)
+        self.prohibit(
+            self.get("cyl_coord", "F") == "T" and (self.get("p", 0) or 0) == 0,
+            "recon_type = 2 (MUSCL) does not support 2D axisymmetric coordinates (cyl_coord = T, p = 0): its slopes ignore the non-uniform axis cell; use WENO",
+        )
+
         if muscl_order is None:
             return
 
@@ -1847,6 +1919,7 @@ class CaseValidator:
         if self.get("synthetic_turbulence", "F") != "T":
             return
 
+        self.prohibit(self.get("cyl_coord", "F") == "T", "synthetic_turbulence requires Cartesian coordinates (#2600)")
         num_turbulent_sources = self.get("num_turbulent_sources", 0) or 0
         self.prohibit(num_turbulent_sources <= 0, "num_turbulent_sources must be > 0 when synthetic_turbulence is enabled")
 
@@ -1881,11 +1954,16 @@ class CaseValidator:
         p = self.get("p", 0) or 0
         self.prohibit(bf_spatial_support and (n == 0 or p != 0), "bf_spatial_support is implemented for 2D only (it forces mom%beg and mom%beg+1)")
 
+        cyl_coord = self.get("cyl_coord", "F") == "T"
         for dir in ["x", "y", "z"]:
             bf = self.get(f"bf_{dir}", "F") == "T"
 
             if not bf:
                 continue
+
+            # In cylindrical coordinates y is r and z is theta: bf_y/bf_z would be a uniform radial/azimuthal acceleration,
+            # singular at the axis, not a Cartesian gravity. bf_x is along the axis and stays valid.
+            self.prohibit(cyl_coord and dir != "x", f"bf_{dir} requires Cartesian coordinates (with cyl_coord it is a radial/azimuthal force); only bf_x (axial) is allowed")
 
             self.prohibit(self.get(f"k_{dir}") is None, f"k_{dir} must be specified if bf_{dir} is true")
             self.prohibit(self.get(f"w_{dir}") is None, f"w_{dir} must be specified if bf_{dir} is true")
@@ -2180,7 +2258,6 @@ class CaseValidator:
         if self.get("amr", "F") == "T":
             # One composite pressure system over the base grid and its blocks, solved every stage
             self.prohibit(self.get("amr_subcycle", "F") == "T", "proj_method with amr does not support amr_subcycle")
-            self.prohibit((self.get("amr_max_level") or 1) > 1, "proj_method with amr supports one refined level (amr_max_level = 1)")
             for flag in ["ib", "chemistry", "diff_sts"]:
                 self.prohibit(self.get(flag, "F") == "T", f"proj_method with amr does not support {flag} = T")
             self.prohibit(self.get("model_eqns") == 3, "proj_method with amr requires model_eqns = 2")
@@ -2661,6 +2738,8 @@ class CaseValidator:
 
         n = self.get("n", 0)
         p = self.get("p", 0)
+        # Smearing, cell volumes and bubble motion treat (x, r, theta) as Cartesian (#2598)
+        self.prohibit(self.get("cyl_coord", "F") == "T" and (p or 0) > 0, "bubbles_lagrange does not support 3D cylindrical coordinates")
         file_per_process = self.get("file_per_process", "F") == "T"
         model_eqns = self.get("model_eqns")
         cluster_type = self.get("lag_params%cluster_type")
@@ -2943,6 +3022,7 @@ class CaseValidator:
         parallel_io = self.get("parallel_io", "F") == "T"
         down_sample = self.get("down_sample", "F") == "T"
         igr = self.get("igr", "F") == "T"
+        bubbles_euler = self.get("bubbles_euler", "F") == "T"
         p = self.get("p", 0)
         file_per_process = self.get("file_per_process", "F") == "T"
         m = self.get("m", 0)
@@ -2953,6 +3033,8 @@ class CaseValidator:
         if down_sample:
             self.prohibit(not parallel_io, "down sample requires parallel_io = T")
             self.prohibit(not igr, "down sample requires igr = T")
+            # The bubbles_euler (and qbmm) output branch writes the full-resolution fields (#1680)
+            self.prohibit(bubbles_euler, "down sample is not supported with bubbles_euler (or qbmm)")
             self.prohibit(p == 0, "down sample requires 3D (p > 0)")
             self.prohibit(not file_per_process, "down sample requires file_per_process = T")
             if m is not None and m >= 0:
@@ -3212,8 +3294,19 @@ class CaseValidator:
         n = self.get("n", 0)
         p = self.get("p", 0)
 
+        cyl_coord = self.get("cyl_coord", "F") == "T"
+
         self.prohibit(mixlayer_vel_profile and n == 0, "mixlayer_vel_profile requires n > 0")
         self.prohibit(mixlayer_perturb and p == 0, "mixlayer_perturb requires p > 0")
+        # The temporal mixing layer is planar about y = 0: in (x, r) the tanh profile has a kink on the axis and the
+        # perturbation's Cartesian wave vectors and velocity components are applied to (r, theta)
+        for flag, on in (("mixlayer_vel_profile", mixlayer_vel_profile), ("mixlayer_perturb", mixlayer_perturb)):
+            self.prohibit(on and cyl_coord, f"{flag} requires Cartesian coordinates (the mixing layer is planar about y = 0)")
+        # Simplex noise is evaluated at (x, r, theta) and its velocity added to (u_x, u_r, u_theta): multivalued at the 3D axis
+        self.prohibit(
+            self.get("simplex_perturb", "F") == "T" and cyl_coord and (p or 0) > 0,
+            "simplex_perturb does not support 3D cylindrical coordinates: the noise is evaluated in (x, r, theta), so it is multivalued at the axis",
+        )
         if elliptic_smoothing and elliptic_smoothing_iters is not None:
             self.prohibit(elliptic_smoothing_iters < 1, "elliptic_smoothing_iters must be positive")
 
@@ -3365,6 +3458,10 @@ class CaseValidator:
                 if direction in [1, 2, 3]:
                     self.prohibit(centroid[direction - 1] is not None, f"Rectangle Patch {i} of Dir {direction} can't have centroid in Dir {direction}")
                     self.prohibit(length[direction - 1] is not None, f"Rectangle Patch {i} of Dir {direction} can't have length in Dir {direction}")
+
+            # The r = 0 face of a cylindrical grid is the axis, not a boundary: a patch there would replace its axis treatment
+            cyl = self.get("cyl_coord", "F") == "T" and (self.get("y_domain%beg") or 0.0) == 0.0
+            self.prohibit(cyl and direction == 2 and self.get(f"patch_bc({i})%loc") == -1, f"patch_bc({i}) cannot be on the axis (dir = 2, loc = -1) with cyl_coord")
 
             # Check for incompatible BC types
             if bc_type is not None:
@@ -3557,16 +3654,21 @@ class CaseValidator:
     def check_qm(self):
         """Checks Q-criterion output constraints (post-process)"""
         qm_wrt = self.get("qm_wrt", "F") == "T"
-        n = self.get("n", 0)
+        p = self.get("p", 0)
+        cyl_coord = self.get("cyl_coord", "F") == "T"
 
-        self.prohibit(n == 0 and qm_wrt, "qm_wrt requires n > 0 (at least 2D)")
+        # The velocity-gradient tensor is 3D Cartesian: it reads mom%beg+2 and the z stencil (#2594, #2595)
+        self.prohibit(qm_wrt and p == 0, "qm_wrt requires p > 0 (3D)")
+        self.prohibit(qm_wrt and cyl_coord, "qm_wrt requires Cartesian coordinates")
 
     def check_liutex_post(self):
         """Checks liutex output constraints (post-process)"""
         liutex_wrt = self.get("liutex_wrt", "F") == "T"
-        n = self.get("n", 0)
+        p = self.get("p", 0)
+        cyl_coord = self.get("cyl_coord", "F") == "T"
 
-        self.prohibit(n == 0 and liutex_wrt, "liutex_wrt requires n > 0 (at least 2D)")
+        self.prohibit(liutex_wrt and p == 0, "liutex_wrt requires p > 0 (3D)")
+        self.prohibit(liutex_wrt and cyl_coord, "liutex_wrt requires Cartesian coordinates")
 
     def check_surface_tension_post(self):
         """Checks surface tension output constraints (post-process)"""
@@ -3584,6 +3686,7 @@ class CaseValidator:
         self.prohibit(self.get("p", 0) == 0, "sim_data requires p > 0 (3D)")
         self.prohibit(self.get("num_fluids") != 2, "sim_data requires num_fluids = 2")
         self.prohibit(self.get("model_eqns") not in [2, 3], "sim_data requires model_eqns = 2 or 3")
+        self.prohibit(self.get("cyl_coord", "F") == "T", "sim_data requires Cartesian coordinates: its volume integrals use dx*dy*dz (#2594)")
 
     def check_no_flow_variables(self):
         """Checks that at least one flow variable is selected (post-process)"""

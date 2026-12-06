@@ -88,20 +88,18 @@ module m_projection
     !! frame's faces are seeded. regrid_u holds the new blocks' face velocities while a regrid replaces the frames
     integer                                        :: cur_frame = 0
     type(mg_amr_grid), dimension(0:mga_max_blocks) :: frame_u, frame_p
-    type(mg_amr_grid), dimension(mga_max_blocks)   :: regrid_u
+    type(mg_amr_grid), dimension(0:mga_max_blocks) :: regrid_u
     logical, dimension(0:mga_max_blocks)           :: frame_ready = .false.
-    !> The blocks a regrid replaces: their count, the base cell under each one's first cell and its last cell index
+    !> The blocks a regrid replaces: their count and each one's origin
+    !! (its first cell's index among all cells of its level), its last cell index and its level
     integer                               :: old_blocks = 0
-    integer, dimension(3, mga_max_blocks) :: old_lo = 0, old_last = 0
+    integer, dimension(3, mga_max_blocks) :: old_org = 0, old_last = 0
+    integer, dimension(mga_max_blocks)    :: old_lev = 0
     logical                                     :: block_frame = .false.  !< the working frame is an AMR block
-    integer                                     :: frame_lo(3) = 0, frame_ratio = 1  !< its first cell's base cell; its ratio
-    logical, dimension(3)                       :: seam_lo_base, seam_hi_base, has_pres_out_base
-    !> Base-grid cells whose high face in direction d is a block's edge (bit d - 1 set): the stage-lag correction skips those
-    !! faces on both levels, since its fluxes are not in the AMR flux registers
-    integer, allocatable, dimension(:,:,:) :: edge_mask
-    logical                                :: edge_mask_built = .false.
-    $:GPU_DECLARE(create='[edge_mask]')
-    $:GPU_DECLARE(create='[frame_u, frame_p, regrid_u, block_frame, frame_lo, frame_ratio]')
+    !> The working frame's grid in the composite solve and its parent's; its parent's cell under its first cell; its ratio
+    integer               :: frame_id = 0, frame_par = 0, frame_lo(3) = 0, frame_ratio = 1
+    logical, dimension(3) :: seam_lo_base, seam_hi_base, has_pres_out_base
+    $:GPU_DECLARE(create='[frame_u, frame_p, regrid_u, block_frame, frame_id, frame_par, frame_lo, frame_ratio]')
 
 contains
 
@@ -172,8 +170,6 @@ contains
             do i = 1, 3
                 seam_lo_base(i) = seam_lo(i); seam_hi_base(i) = seam_hi(i); has_pres_out_base(i) = has_pres_out(i)
             end do
-            @:ALLOCATE(edge_mask(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
-                       & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
             call s_frame_storage(0, idwbuff%beg, idwbuff%end)
         end if
 
@@ -312,33 +308,10 @@ contains
 
     end subroutine s_projection_frame
 
-    !> Mark the base-grid faces on the edges of the level-1 blocks (static blocks, one rank)
-    impure subroutine s_build_edge_mask()
-
-        integer :: blk, d, side, face
-        integer :: lo(3), hi(3), flo(3), fhi(3)
-
-        edge_mask = 0
-        do blk = 1, amr_num_blocks
-            if (amr_block_level(blk) /= 1) cycle
-            lo = 0; hi = 0
-            lo(1:num_dims) = amr_region_lo_all(1:num_dims, blk); hi(1:num_dims) = amr_region_hi_all(1:num_dims, blk)
-            do d = 1, num_dims
-                do side = 1, 2
-                    face = merge(lo(d) - 1, hi(d), side == 1)
-                    flo = lo; fhi = hi; flo(d) = face; fhi(d) = face
-                    edge_mask(flo(1):fhi(1),flo(2):fhi(2),flo(3):fhi(3)) = ior(edge_mask(flo(1):fhi(1),flo(2):fhi(2), &
-                              & flo(3):fhi(3)), 2**(d - 1))
-                end do
-            end do
-        end do
-        $:GPU_UPDATE(device='[edge_mask]')
-        edge_mask_built = .true.
-
-    end subroutine s_build_edge_mask
-
-    !> Whether the face between cell (j, k, l) and the next one in direction dir is a coarse-fine face: a block's edge, seen from
-    !! the block or from the base grid. A block's edge shared with another block is not: both compute the same face
+    !> Whether the face between cell (j, k, l) and the next one in direction dir is a coarse-fine face. From the coarse side: one
+    !! of its two cells lies under a child block. From the fine side: a block's edge, unless it is shared with another block of
+    !! its level, since both then compute the same face. The stage-lag correction skips these faces: its fluxes are not in the AMR
+    !! flux registers
     pure function f_edge_face(dir, j, k, l) result(edge)
 
         $:GPU_ROUTINE(function_name='f_edge_face', parallelism='[seq]', cray_inline=True)
@@ -347,20 +320,21 @@ contains
         logical             :: edge
         integer             :: idx(3), last(3), cell(3), i
 
-        if (block_frame) then
+        idx = [j, k, l]
+        idx(dir) = idx(dir) + 1
+        edge = (mga_grid(frame_id)%v(j, k, l, mga_own) > 0.5_wp) .neqv. (mga_grid(frame_id)%v(idx(1), idx(2), idx(3), &
+                & mga_own) > 0.5_wp)
+        if (block_frame .and. .not. edge) then
             idx = [j, k, l]; last = [m, n, p]
-            edge = idx(dir) == -1 .or. idx(dir) == last(dir)
-            if (edge) then
-                ! The base cell under the ghost across the face
+            if (idx(dir) == -1 .or. idx(dir) == last(dir)) then
+                ! The parent's cell under the ghost across the face
                 if (idx(dir) == last(dir)) idx(dir) = idx(dir) + 1
                 cell = 0
                 do i = 1, num_dims
                     cell(i) = frame_lo(i) + floor(real(idx(i), wp)/real(frame_ratio, wp))
                 end do
-                edge = mga_grid(0)%v(cell(1), cell(2), cell(3), mga_own) < 0.5_wp
+                edge = mga_grid(frame_par)%v(cell(1), cell(2), cell(3), mga_own) < 0.5_wp
             end if
-        else
-            edge = btest(edge_mask(j, k, l), dir - 1)
         end if
 
     end function f_edge_face
@@ -368,110 +342,117 @@ contains
     !> Before a regrid replaces the blocks: put the working state back in the base grid's frame and keep the blocks' layout
     impure subroutine s_projection_regrid_begin()
 
-        integer :: g
+        integer :: g, par, lo(3)
 
         call s_projection_frame(0)
-        old_blocks = amr_num_blocks
-        do g = 1, min(old_blocks, mga_max_blocks)
-            call s_block_layout(g, old_lo(:,g), old_last(:,g))
+        old_blocks = min(amr_num_blocks, mga_max_blocks)
+        do g = 1, old_blocks
+            call s_mga_block_geometry(g, old_lev(g), par, lo, old_org(:,g), old_last(:,g))
         end do
 
     end subroutine s_projection_regrid_begin
 
-    !> Block g's layout: the base cell under its first cell and its last cell index (0 in an inactive direction)
-    impure subroutine s_block_layout(g, lo, last)
-
-        integer, intent(in)  :: g
-        integer, intent(out) :: lo(3), last(3)
-
-        lo = 0
-        last = 0
-        lo(1:num_dims) = amr_region_lo_all(1:num_dims,g)
-        last(1:num_dims) = amr_ref_ratio*(amr_region_hi_all(1:num_dims,g) - lo(1:num_dims) + 1) - 1
-
-    end subroutine s_block_layout
-
-    !> After a regrid: seed the new blocks' face velocity, which transports their next stage. A fine face takes the base grid's
-    !! face velocity, constant across a base face and linear between two, so each fine cell keeps its base cell's divergence; a
-    !! face an old block held keeps that block's value. The composite solve's grids are rebuilt on their next use
+    !> After a regrid: seed the new blocks' face velocity, which transports their next stage. Coarsest level first, a fine face
+    !! takes its parent's face velocity, constant across a parent face and linear between two, so each fine cell keeps its parent
+    !! cell's divergence; a face an old block of the same level held keeps that block's value. The composite solve's grids are
+    !! rebuilt on their next use
     impure subroutine s_projection_regrid_end()
 
-        integer  :: g, o, d, i, j, k, l, ratio, q, j0, j1, k0, k1, l0, l1
-        integer  :: lo(3), last(3), blo(3), bhi(3), idx(3), cell(3), sh(3), olast(3)
+        integer  :: g, o, d, i, j, k, l, ratio, q, lev, par, max_lev, j0, j1, k0, k1, l0, l1
+        integer  :: lo(3), org(3), last(3), blo(3), bhi(3), idx(3), cell(3), sh(3), olast(3)
         real(wp) :: frac, val
         logical  :: seeded
 
         ratio = amr_ref_ratio
-        edge_mask_built = .false.
         call s_finalize_multigrid_amr()
         @:PROHIBIT(amr_num_blocks > mga_max_blocks, "proj_method with amr: more blocks than mga_max_blocks")
         seeded = faces_ready  ! the base grid's; before the first stage every frame is seeded from the cell velocities instead
-        do g = 1, merge(amr_num_blocks, 0, seeded)
-            call s_block_layout(g, lo, last)
-            blo = merge(-buff_size, 0, [1, 2, 3] <= num_dims)
-            bhi = last - blo
-            @:ALLOCATE(regrid_u(g)%v(blo(1):bhi(1), blo(2):bhi(2), blo(3):bhi(3), 1:2*num_dims))
-            @:ACC_SETUP_mg_amr_grid(regrid_u(g))
-            regrid_u(g)%v = 0._wp
-            $:GPU_UPDATE(device='[regrid_u(g)%v]')
-            j0 = -1; j1 = last(1)
-            k0 = merge(-1, 0, num_dims > 1); k1 = last(2)
-            l0 = merge(-1, 0, num_dims > 2); l1 = last(3)
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[d, i, j, k, l, q, idx, cell, frac, val]', firstprivate='[g, ratio]', &
-                                & copyin='[lo]')
-            do l = l0, l1
-                do k = k0, k1
-                    do j = j0, j1
-                        $:GPU_LOOP(parallelism='[seq]')
-                        do d = 1, num_dims
-                            idx = [j, k, l]
-                            idx(d) = 0
-                            if (idx(1) >= 0 .and. idx(2) >= 0 .and. idx(3) >= 0) then
-                                idx = [j, k, l]
-                                cell = lo
+        max_lev = merge(maxval(amr_block_level(1:amr_num_blocks)), 0, seeded)
+        if (seeded) call s_regrid_storage(0, idwbuff%beg, idwbuff%end)
+        do lev = merge(0, 1, seeded), max_lev
+            do g = merge(1, 0, lev > 0), merge(amr_num_blocks, 0, lev > 0)
+                if (lev == 0) then
+                    ! The base grid's own faces, the source of level 1
+                    j0 = idwbuff(1)%beg; j1 = idwbuff(1)%end
+                    k0 = idwbuff(2)%beg; k1 = idwbuff(2)%end
+                    l0 = idwbuff(3)%beg; l1 = idwbuff(3)%end
+                    $:GPU_PARALLEL_LOOP(collapse=3, private='[d, j, k, l]')
+                    do l = l0, l1
+                        do k = k0, k1
+                            do j = j0, j1
                                 $:GPU_LOOP(parallelism='[seq]')
-                                do i = 1, num_dims
-                                    cell(i) = lo(i) + idx(i)/ratio
+                                do d = 1, num_dims
+                                    regrid_u(0)%v(j, k, l, d) = u_face(j, k, l, d)
                                 end do
-                                q = idx(d) + 1
-                                cell(d) = lo(d) - 1 + q/ratio
-                                frac = real(mod(q, ratio), wp)/real(ratio, wp)
-                                val = u_face(cell(1), cell(2), cell(3), d)
-                                cell(d) = cell(d) + 1
-                                if (frac > 0._wp) val = (1._wp - frac)*val + frac*u_face(cell(1), cell(2), cell(3), d)
-                                regrid_u(g)%v(j, k, l, d) = val
-                            end if
+                            end do
                         end do
                     end do
-                end do
-            end do
-            $:END_GPU_PARALLEL_LOOP()
-            do o = 1, min(old_blocks, mga_max_blocks)
-                if (.not. associated(frame_u(o)%v)) cycle
-                if (.not. frame_ready(o)) cycle
-                sh = ratio*(lo - old_lo(:,o))
-                olast = old_last(:,o)
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[d, j, k, l, idx]', firstprivate='[g, o]', copyin='[sh, olast]')
+                    $:END_GPU_PARALLEL_LOOP()
+                    cycle
+                end if
+                if (amr_block_level(g) /= lev) cycle
+                call s_mga_block_geometry(g, i, par, lo, org, last)
+                blo = merge(-buff_size, 0, [1, 2, 3] <= num_dims)
+                bhi = last - blo
+                call s_regrid_storage(g, blo, bhi)
+                j0 = -1; j1 = last(1)
+                k0 = merge(-1, 0, num_dims > 1); k1 = last(2)
+                l0 = merge(-1, 0, num_dims > 2); l1 = last(3)
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[d, i, j, k, l, q, idx, cell, frac, val]', firstprivate='[g, par, &
+                                    & ratio]', copyin='[lo]')
                 do l = l0, l1
                     do k = k0, k1
                         do j = j0, j1
                             $:GPU_LOOP(parallelism='[seq]')
                             do d = 1, num_dims
-                                ! The same face in the old block, if it has it: its own cells' faces, low edge included
-                                idx = [j + sh(1), k + sh(2), l + sh(3)]
-                                if (idx(d) >= -1 .and. idx(d) <= olast(d)) then
-                                    idx(d) = 0
-                                    if (idx(1) >= 0 .and. idx(2) >= 0 .and. idx(3) >= 0 .and. idx(1) <= olast(1) &
-                                        & .and. idx(2) <= olast(2) .and. idx(3) <= olast(3)) then
-                                        idx = [j + sh(1), k + sh(2), l + sh(3)]
-                                        regrid_u(g)%v(j, k, l, d) = frame_u(o)%v(idx(1), idx(2), idx(3), d)
-                                    end if
+                                idx = [j, k, l]
+                                idx(d) = 0
+                                if (idx(1) >= 0 .and. idx(2) >= 0 .and. idx(3) >= 0) then
+                                    idx = [j, k, l]
+                                    cell = lo
+                                    $:GPU_LOOP(parallelism='[seq]')
+                                    do i = 1, num_dims
+                                        cell(i) = lo(i) + idx(i)/ratio
+                                    end do
+                                    q = idx(d) + 1
+                                    cell(d) = lo(d) - 1 + q/ratio
+                                    frac = real(mod(q, ratio), wp)/real(ratio, wp)
+                                    val = regrid_u(par)%v(cell(1), cell(2), cell(3), d)
+                                    cell(d) = cell(d) + 1
+                                    if (frac > 0._wp) val = (1._wp - frac)*val + frac*regrid_u(par)%v(cell(1), cell(2), cell(3), d)
+                                    regrid_u(g)%v(j, k, l, d) = val
                                 end if
                             end do
                         end do
                     end do
                 end do
                 $:END_GPU_PARALLEL_LOOP()
+                do o = 1, old_blocks
+                    if (old_lev(o) /= lev .or. .not. associated(frame_u(o)%v) .or. .not. frame_ready(o)) cycle
+                    sh = org - old_org(:,o)
+                    olast = old_last(:,o)
+                    $:GPU_PARALLEL_LOOP(collapse=3, private='[d, j, k, l, idx]', firstprivate='[g, o]', copyin='[sh, olast]')
+                    do l = l0, l1
+                        do k = k0, k1
+                            do j = j0, j1
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do d = 1, num_dims
+                                    ! The same face in the old block, if it has it: its own cells' faces, low edge included
+                                    idx = [j + sh(1), k + sh(2), l + sh(3)]
+                                    if (idx(d) >= -1 .and. idx(d) <= olast(d)) then
+                                        idx(d) = 0
+                                        if (idx(1) >= 0 .and. idx(2) >= 0 .and. idx(3) >= 0 .and. idx(1) <= olast(1) &
+                                            & .and. idx(2) <= olast(2) .and. idx(3) <= olast(3)) then
+                                            idx = [j + sh(1), k + sh(2), l + sh(3)]
+                                            regrid_u(g)%v(j, k, l, d) = frame_u(o)%v(idx(1), idx(2), idx(3), d)
+                                        end if
+                                    end if
+                                end do
+                            end do
+                        end do
+                    end do
+                    $:END_GPU_PARALLEL_LOOP()
+                end do
             end do
         end do
 
@@ -495,33 +476,51 @@ contains
                 end do
             end do
             $:END_GPU_PARALLEL_LOOP()
-            @:DEALLOCATE(regrid_u(g)%v)
             frame_ready(g) = .true.
+        end do
+        do g = 0, merge(amr_num_blocks, -1, seeded)
+            @:DEALLOCATE(regrid_u(g)%v)
         end do
 
     end subroutine s_projection_regrid_end
 
-    !> The blocks' ghost shifts for the composite solve, from the ghost densities the blocks left in slot mga_h. A ghost's pressure
-    !! is the base pressure interpolated to it (m_multigrid_amr) plus, per direction, the body force over its offset off (in base
-    !! cells) from its parent, on the difference between its own density and the base face's: the interpolated part is then only
-    !! what the base grid's face balance leaves, and a fluid at rest stays at rest across a block's edge
+    !> Zeroed storage for a regrid's face velocities on grid g, over cells lo to hi
+    impure subroutine s_regrid_storage(g, lo, hi)
+
+        integer, intent(in) :: g, lo(3), hi(3)
+
+        @:ALLOCATE(regrid_u(g)%v(lo(1):hi(1), lo(2):hi(2), lo(3):hi(3), 1:2*num_dims))
+        @:ACC_SETUP_mg_amr_grid(regrid_u(g))
+        regrid_u(g)%v = 0._wp
+        $:GPU_UPDATE(device='[regrid_u(g)%v]')
+
+    end subroutine s_regrid_storage
+
+    !> The blocks' ghost shifts for the composite solve, from the densities the grids handed it (slot mga_rho). A ghost's pressure
+    !! is its parent's pressure interpolated to it (m_multigrid_amr) plus, per direction, the body force over its offset off (in
+    !! parent cells) from its parent cell, on the difference between its own density and the parent face's: the interpolated part
+    !! is then only what the parent's face balance leaves, and a fluid at rest stays at rest across a block's edge. Run on the
+    !! base grid, whose cell widths give every level's
     subroutine s_block_shifts(accel)
 
         real(wp), dimension(3), intent(in) :: accel
-        integer                            :: g, i, j, k, l, ratio, nx, ny, nz, gy, gz
-        integer                            :: lo(3), cell(3), nbr(3), idx(3)
+        integer                            :: g, i, j, k, l, ratio, nx, ny, nz, gy, gz, pg, scale, c0
+        integer                            :: lo(3), org(3), cell(3), nbr(3), idx(3)
         real(wp)                           :: off, width, shift
 
         ratio = amr_ref_ratio
         do g = 1, amr_num_blocks
+            pg = mga_par(g)
             lo = mga_lo(:,g)
+            org = mga_org(:,g)
+            scale = ratio**mga_lev(g)
             nx = mga_last(1, g)
             ny = mga_last(2, g)
             nz = mga_last(3, g)
             gy = merge(1, 0, ny > 0)
             gz = merge(1, 0, nz > 0)
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, nbr, idx, off, width, shift]', firstprivate='[ratio]', &
-                                & copyin='[accel, lo]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, cell, nbr, idx, off, width, shift, c0]', firstprivate='[ratio, &
+                                & scale, g, pg]', copyin='[accel, lo, org]')
             do l = -gz, nz + gz
                 do k = -gy, ny + gy
                     do j = -1, nx + 1
@@ -536,16 +535,20 @@ contains
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, num_dims
                                 off = (real(modulo(idx(i), ratio), wp) + 0.5_wp)/real(ratio, wp) - 0.5_wp
-                                if (i == 1) width = dx(cell(1))
-                                if (i == 2) width = dy(cell(2))
-                                if (i == 3) width = dz(cell(3))
+                                ! The parent cell's width, from the base cell it lies in
+                                c0 = (org(i) + idx(i))/scale
+                                if (i == 1) width = dx(c0)
+                                if (i == 2) width = dy(c0)
+                                if (i == 3) width = dz(c0)
+                                width = width*real(ratio, wp)/real(scale, wp)
                                 nbr = cell
                                 nbr(i) = cell(i) + merge(1, -1, off > 0._wp)
-                                shift = shift + accel(i)*off*width*(mga_grid(g)%v(j, k, l, mga_h) - 0.5_wp*(rhostar(cell(1), &
-                                    & cell(2), cell(3)) + rhostar(nbr(1), nbr(2), nbr(3))))
+                                shift = shift + accel(i)*off*width*(mga_grid(g)%v(j, k, l, &
+                                    & mga_rho) - 0.5_wp*(mga_grid(pg)%v(cell(1), cell(2), cell(3), &
+                                    & mga_rho) + mga_grid(pg)%v(nbr(1), nbr(2), nbr(3), mga_rho)))
                             end do
                             ! A ghost inside another block takes that block's pressure as it is
-                            if (mga_grid(0)%v(cell(1), cell(2), cell(3), mga_own) > 0.5_wp) shift = 0._wp
+                            if (mga_grid(pg)%v(cell(1), cell(2), cell(3), mga_own) > 0.5_wp) shift = 0._wp
                             mga_grid(g)%v(j, k, l, mga_h) = shift
                         end if
                     end do
@@ -556,18 +559,21 @@ contains
 
     end subroutine s_block_shifts
 
-    !> The base grid's face velocity on the blocks' edges: the mean of the fine faces' predictor (kept in the blocks' frames) less,
-    !! once solved (tau > 0), the composite solve's flux through the face. Both levels then move the same volume through an edge
+    !> The working frame's face velocity on its child blocks' edges: the mean of the fine faces' predictor (kept in the blocks'
+    !! frames) less, once solved (tau > 0), the composite solve's flux through the face. Both levels then move the same volume
+    !! through an edge
     subroutine s_sync_edge_faces(tau)
 
         real(wp), intent(in) :: tau
-        integer              :: g, d, side, j, k, l, a, b, c, ratio, fine_face, kids, j0, j1, k0, k1, l0, l1, r1, r2, r3
+        integer              :: g, d, side, j, k, l, a, b, c, ratio, fine_face, kids, j0, j1, k0, k1, l0, l1, r1, r2, r3, pf
         integer              :: lo(3), hi(3), flo(3), fhi(3), rr(3), fi(3)
         real(wp)             :: total, area
 
         ratio = amr_ref_ratio
         kids = ratio**(num_dims - 1)
+        pf = cur_frame
         do g = 1, amr_num_blocks
+            if (mga_last(1, g) < 0 .or. mga_par(g) /= pf .or. mga_lev(g) == 0) cycle
             call s_mga_block_cells(g, lo, hi)
             do d = 1, num_dims
                 rr = merge(ratio - 1, 0, [1, 2, 3] <= num_dims)
@@ -583,7 +589,7 @@ contains
                     l0 = flo(3); l1 = fhi(3)
                     r1 = rr(1); r2 = rr(2); r3 = rr(3)
                     $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, a, b, c, fi, total, area]', firstprivate='[ratio, kids, &
-                                        & fine_face, d, g, tau]', copyin='[lo]')
+                                        & fine_face, d, g, pf, tau]', copyin='[lo]')
                     do l = l0, l1
                         do k = k0, k1
                             do j = j0, j1
@@ -606,7 +612,7 @@ contains
                                     if (d /= 1) area = area*dx(j)
                                     if (num_dims > 1 .and. d /= 2) area = area*dy(k)
                                     if (num_dims > 2 .and. d /= 3) area = area*dz(l)
-                                    u_face(j, k, l, d) = u_face(j, k, l, d) - tau*mga_grid(0)%v(j, k, l, mga_flux + d)/area
+                                    u_face(j, k, l, d) = u_face(j, k, l, d) - tau*mga_grid(pf)%v(j, k, l, mga_flux + d)/area
                                 end if
                             end do
                         end do
@@ -807,10 +813,10 @@ contains
     end function f_face_bc
 
     !> Advective RHS of one direction sweep, upwinded on the face velocity; energy is rebuilt from p after the pressure solve
-    subroutine s_projection_rhs(id, qL_prim_rsx_vf, qR_prim_rsx_vf, q_prim_vf, rhs_vf, bc_type)
+    subroutine s_projection_rhs(id, qL_prim_rs_vf, qR_prim_rs_vf, q_prim_vf, rhs_vf, bc_type)
 
         integer, intent(in) :: id
-        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rsx_vf, qR_prim_rsx_vf
+        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
         type(scalar_field), dimension(sys_size), intent(inout) :: rhs_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
@@ -899,30 +905,30 @@ contains
                                     alpha_up = real(q_prim_vf(eqn_idx%adv%beg + i - 1)%sf(${SF(' + 1')}$), wp)
                                     alpha_rho_up = real(q_prim_vf(i)%sf(${SF(' + 1')}$), wp)
                                 else if (upwind_l) then
-                                    alpha_up = qL_prim_rsx_vf(j, k, l, eqn_idx%adv%beg + i - 1)
-                                    alpha_rho_up = qL_prim_rsx_vf(j, k, l, i)
+                                    alpha_up = qL_prim_rs_vf(j, k, l, eqn_idx%adv%beg + i - 1)
+                                    alpha_rho_up = qL_prim_rs_vf(j, k, l, i)
                                 else
-                                    alpha_up = qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
-                                    alpha_rho_up = qR_prim_rsx_vf(${SF(' + 1')}$, i)
+                                    alpha_up = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
+                                    alpha_rho_up = qR_prim_rs_vf(${SF(' + 1')}$, i)
                                 end if
-                                flux_rsx_vf(j, k, l, eqn_idx%adv%beg + i - 1) = alpha_up*u_f
-                                flux_rsx_vf(j, k, l, i) = alpha_rho_up*u_f
+                                flux_rs_vf(j, k, l, eqn_idx%adv%beg + i - 1) = alpha_up*u_f
+                                flux_rs_vf(j, k, l, i) = alpha_rho_up*u_f
                                 mass_flux = mass_flux + alpha_rho_up*u_f
                             end do
                             ! Momentum rides on the summed mass flux, so mass and momentum move with one operator
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, num_dims
                                 if (near_ib .and. upwind_l) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
+                                    flux_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
                                                 & - 1)%sf(j, k, l), wp)
                                 else if (near_ib) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
+                                    flux_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
                                                 & - 1)%sf(${SF(' + 1')}$), wp)
                                 else if (upwind_l) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qL_prim_rsx_vf(j, k, l, &
+                                    flux_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qL_prim_rs_vf(j, k, l, &
                                                 & eqn_idx%mom%beg + i - 1)
                                 else
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qR_prim_rsx_vf(${SF(' + 1')}$, &
+                                    flux_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qR_prim_rs_vf(${SF(' + 1')}$, &
                                                 & eqn_idx%mom%beg + i - 1)
                                 end if
                             end do
@@ -935,11 +941,11 @@ contains
                                     else if (near_ib) then
                                         alpha_up = real(q_prim_vf(i)%sf(${SF(' + 1')}$), wp)
                                     else if (upwind_l) then
-                                        alpha_up = qL_prim_rsx_vf(j, k, l, i)
+                                        alpha_up = qL_prim_rs_vf(j, k, l, i)
                                     else
-                                        alpha_up = qR_prim_rsx_vf(${SF(' + 1')}$, i)
+                                        alpha_up = qR_prim_rs_vf(${SF(' + 1')}$, i)
                                     end if
-                                    flux_rsx_vf(j, k, l, i) = mass_flux*alpha_up
+                                    flux_rs_vf(j, k, l, i) = mass_flux*alpha_up
                                 end do
                             #:endif
                             if (near_ib .and. upwind_l) then
@@ -947,19 +953,19 @@ contains
                             else if (near_ib) then
                                 face_flux(j, k, l) = u_f*real(q_prim_vf(eqn_idx%E)%sf(${SF(' + 1')}$), wp)
                             else if (upwind_l) then
-                                face_flux(j, k, l) = u_f*qL_prim_rsx_vf(j, k, l, eqn_idx%E)
+                                face_flux(j, k, l) = u_f*qL_prim_rs_vf(j, k, l, eqn_idx%E)
                             else
-                                face_flux(j, k, l) = u_f*qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%E)
+                                face_flux(j, k, l) = u_f*qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%E)
                             end if
                             ! AMR refluxes every equation's flux, and the volume fractions' source through the face velocity
-                            flux_rsx_vf(j, k, l, eqn_idx%E) = 0._wp
-                            if (amr) flux_src_rsx_vf(j, k, l, eqn_idx%adv%beg) = u_f
+                            flux_rs_vf(j, k, l, eqn_idx%E) = 0._wp
+                            if (amr) flux_src_rs_vf(j, k, l, eqn_idx%adv%beg) = u_f
                             ! The color function is not reconstructed; upwind its cell value
                             if (surface_tension) then
                                 if (upwind_l) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(j, k, l), wp)
+                                    flux_rs_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(j, k, l), wp)
                                 else
-                                    flux_rsx_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(${SF(' + 1')}$), wp)
+                                    flux_rs_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(${SF(' + 1')}$), wp)
                                 end if
                             end if
                         end do
@@ -976,8 +982,8 @@ contains
                                 ! Energy is rebuilt from the solved pressure, not transported
                                 if (i /= eqn_idx%E .and. .not. (model_eqns == model_eqns_6eq .and. i >= eqn_idx%int_en%beg &
                                     & .and. i <= eqn_idx%int_en%end)) then
-                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((flux_rsx_vf(${SF(' - 1')}$, &
-                                           & i) - flux_rsx_vf(j, k, l, i))/d${XYZ}$(${SV}$), stp)
+                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((flux_rs_vf(${SF(' - 1')}$, &
+                                           & i) - flux_rs_vf(j, k, l, i))/d${XYZ}$(${SV}$), stp)
                                 end if
                             end do
                             p_rate(j, k, l) = p_rate(j, k, l) + (face_flux(${SF(' - 1')}$) - face_flux(j, k, l))/d${XYZ}$(${SV}$)
@@ -992,10 +998,10 @@ contains
 
     !> Face data that the viscous and capillary source fluxes otherwise take from a Riemann solve: interface Reynolds numbers, the
     !! mean face velocity, and for surface tension the face velocity whose divergence makes the color function advect
-    subroutine s_projection_face_props(id, qL_prim_rsx_vf, qR_prim_rsx_vf)
+    subroutine s_projection_face_props(id, qL_prim_rs_vf, qR_prim_rs_vf)
 
         integer, intent(in)                                                                 :: id
-        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rsx_vf, qR_prim_rsx_vf
+        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
             real(wp), dimension(3) :: alpha_L, alpha_R
@@ -1029,8 +1035,8 @@ contains
                             if (viscous) then
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, num_fluids
-                                    alpha_L(i) = qL_prim_rsx_vf(j, k, l, eqn_idx%adv%beg + i - 1)
-                                    alpha_R(i) = qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
+                                    alpha_L(i) = qL_prim_rs_vf(j, k, l, eqn_idx%adv%beg + i - 1)
+                                    alpha_R(i) = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
                                 end do
                                 call s_compute_interface_reynolds(alpha_L, Re_L)
                                 call s_compute_interface_reynolds(alpha_R, Re_R)
@@ -1038,27 +1044,27 @@ contains
                                     ! A reacting mixture's viscosity is its transport model's, at each face state's T and Y
                                     $:GPU_LOOP(parallelism='[seq]')
                                     do i = 1, num_species
-                                        Ys_L(i) = qL_prim_rsx_vf(j, k, l, eqn_idx%species%beg + i - 1)
-                                        Ys_R(i) = qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%species%beg + i - 1)
+                                        Ys_L(i) = qL_prim_rs_vf(j, k, l, eqn_idx%species%beg + i - 1)
+                                        Ys_R(i) = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%species%beg + i - 1)
                                     end do
                                     call get_mixture_molecular_weight(Ys_L, mol_weight)
-                                    T_L = qL_prim_rsx_vf(j, k, l, eqn_idx%E)*mol_weight/(gas_constant*qL_prim_rsx_vf(j, k, l, 1))
+                                    T_L = qL_prim_rs_vf(j, k, l, eqn_idx%E)*mol_weight/(gas_constant*qL_prim_rs_vf(j, k, l, 1))
                                     call get_mixture_molecular_weight(Ys_R, mol_weight)
-                                    T_R = qR_prim_rsx_vf(${SF(' + 1')}$, &
-                                                         & eqn_idx%E)*mol_weight/(gas_constant*qR_prim_rsx_vf(${SF(' + 1')}$, 1))
+                                    T_R = qR_prim_rs_vf(${SF(' + 1')}$, &
+                                                         & eqn_idx%E)*mol_weight/(gas_constant*qR_prim_rs_vf(${SF(' + 1')}$, 1))
                                     call compute_viscosity_and_inversion(T_L, Ys_L, T_R, Ys_R, Re_L(1), Re_R(1))
                                 #:endif
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, 2
-                                    Re_avg_rsx_vf(j, k, l, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
+                                    Re_avg_rs_vf(j, k, l, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
                                 end do
                             end if
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, num_vels
-                                vel_src_rsx_vf(j, k, l, i) = 0.5_wp*(qL_prim_rsx_vf(j, k, l, &
-                                               & eqn_idx%mom%beg + i - 1) + qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%mom%beg + i - 1))
+                                vel_src_rs_vf(j, k, l, i) = 0.5_wp*(qL_prim_rs_vf(j, k, l, &
+                                               & eqn_idx%mom%beg + i - 1) + qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%mom%beg + i - 1))
                             end do
-                            if (surface_tension) flux_src_rsx_vf(j, k, l, eqn_idx%adv%beg) = u_face(j, k, l, ${NORM_DIR}$)
+                            if (surface_tension) flux_src_rs_vf(j, k, l, eqn_idx%adv%beg) = u_face(j, k, l, ${NORM_DIR}$)
                         end do
                     end do
                 end do
@@ -1133,14 +1139,14 @@ contains
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
-                            e_rate = (flux_src_rsx_vf(${SF(' - 1')}$, eqn_idx%E) - flux_src_rsx_vf(j, k, l, &
+                            e_rate = (flux_src_rs_vf(${SF(' - 1')}$, eqn_idx%E) - flux_src_rs_vf(j, k, l, &
                                       & eqn_idx%E))/d${XYZ}$(${SV}$)
                             y_rate = 0._wp
                             #:if chemistry
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, num_species
-                                    y_rate(i) = (flux_src_rsx_vf(${SF(' - 1')}$, &
-                                           & eqn_idx%species%beg + i - 1) - flux_src_rsx_vf(j, k, l, &
+                                    y_rate(i) = (flux_src_rs_vf(${SF(' - 1')}$, &
+                                           & eqn_idx%species%beg + i - 1) - flux_src_rs_vf(j, k, l, &
                                            & eqn_idx%species%beg + i - 1))/d${XYZ}$(${SV}$)
                                 end do
                             #:endif
@@ -1481,7 +1487,7 @@ contains
             end if
         #:endfor
         if (ib) call s_ib_faces()
-        if (amr .and. .not. block_frame) call s_sync_edge_faces(0._wp)
+        if (amr) call s_sync_edge_faces(0._wp)
 
     end subroutine s_face_predictor
 
@@ -1606,7 +1612,7 @@ contains
             end if
         #:endfor
         if (ib) call s_ib_faces()
-        if (amr .and. .not. block_frame) call s_sync_edge_faces(tau)
+        if (amr) call s_sync_edge_faces(tau)
 
     end subroutine s_correct_faces
 
@@ -1697,7 +1703,11 @@ contains
         ! A lone fluid's alpha is 1, which the difference leaves unchanged; a reacting mixture's species move with its density
 
         amr_on = amr
-        if (amr .and. .not. edge_mask_built) call s_build_edge_mask()
+        if (amr) then
+            frame_id = cur_frame
+            frame_par = merge(mga_par(max(cur_frame, 1)), 0, block_frame)
+            $:GPU_UPDATE(device='[frame_id, frame_par]')
+        end if
         n_alpha = merge(0, num_fluids, num_fluids == 1)
         n_spec = merge(num_species, 0, chemistry)
         var_beg = merge(num_fluids + n_alpha + n_spec + 1, 1, mom)
@@ -1842,7 +1852,7 @@ contains
         call nvtxEndRange
         if (any(has_pres_out)) call s_pout_rhs()
         if (amr) then
-            call s_mga_set_grid(0, p_diag, cond_x, cond_y, cond_z, p_sys_rhs, p_guess)
+            call s_mga_set_grid(0, p_diag, cond_x, cond_y, cond_z, p_sys_rhs, p_guess, rhostar)
             call s_block_shifts(accel)
             call s_mga_solve(iters, res)
             call s_composite_pressure()
@@ -1930,7 +1940,6 @@ contains
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_diag, p_sys_rhs, p_guess)
         @:DEALLOCATE(cond_x, cond_y, cond_z, p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
         if (amr) then
-            @:DEALLOCATE(edge_mask)
             do i = 0, mga_max_blocks
                 call s_frame_free(i)
             end do

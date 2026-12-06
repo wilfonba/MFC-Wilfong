@@ -143,9 +143,12 @@ source ./mfc.sh load -c phoenix -m g
 **AMD systems:**
 ```shell
 module load rocm amdflang
-# Or use MFC's module loader:
-source ./mfc.sh load -c frontier -m g
+# Or use MFC's module loader (Frontier, amdflang; `-c fcce` for Cray CCE):
+source ./mfc.sh load -c f -m g
 ```
+
+On Frontier, `./mfc.sh run -c frontier` (AMD flang) and `-c frontier_cce` (Cray CCE) GPU runs use GPU-aware MPI (`rdma_mpi = T`) unless the case sets `rdma_mpi`.
+Other systems default to `rdma_mpi = F`, which stages halos through host memory.
 
 ### Verifying GPU Detection
 
@@ -269,7 +272,7 @@ Use `-c <name>` to select one:
 
 ```shell
 ./mfc.sh run case.py -e batch -c phoenix   # Georgia Tech Phoenix
-./mfc.sh run case.py -e batch -c frontier  # OLCF Frontier
+./mfc.sh run case.py -e batch -c frontier  # OLCF Frontier (AMD flang; Cray CCE is frontier_cce)
 ./mfc.sh run case.py -e batch -c delta     # NCSA Delta
 ```
 

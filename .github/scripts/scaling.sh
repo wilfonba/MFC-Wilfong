@@ -22,7 +22,7 @@ config="--gpu mp --mpi --no-debug --no-reldebug"
 # First: the checkout is kept between runs, and a failed build must not leave the last run's logs to be recorded.
 rm -rf "$logs" scaling-run; mkdir -p "$logs" scaling-run
 
-. ./mfc.sh load -c famd -m g
+. ./mfc.sh load -c f -m g
 if [ -z "${SCALING_NO_BUILD:-}" ]; then
     ./mfc.sh build -j 8 $config -t pre_process simulation --case-optimization \
         -i examples/scaling/benchmark.py -- --scaling weak --memory "$weak_gb" || exit 1
@@ -42,15 +42,15 @@ for N in "${nodes[@]}"; do
 #SBATCH --output=$logs/job-$N.out
 
 cd "\$SLURM_SUBMIT_DIR"
-. ./mfc.sh load -c famd -m g
+. ./mfc.sh load -c f -m g
 
 for kind in weak strong; do
     mem=\$([ \$kind = weak ] && echo $weak_gb || echo $strong_gb)
     dir=scaling-run/\$kind-$N
     mkdir -p \$dir && cp examples/scaling/benchmark.py \$dir/case.py
-    ./mfc.sh run \$dir/case.py -c frontier_amd -n 8 -N $N --no-build $config -t pre_process \\
+    ./mfc.sh run \$dir/case.py -c frontier -n 8 -N $N --no-build $config -t pre_process \\
         -- --scaling \$kind --memory \$mem > $logs/\$kind-$N-pre.out 2>&1 || continue
-    ./mfc.sh run \$dir/case.py -c frontier_amd -n 8 -N $N --no-build $config -t simulation --case-optimization \\
+    ./mfc.sh run \$dir/case.py -c frontier -n 8 -N $N --no-build $config -t simulation --case-optimization \\
         -- --scaling \$kind --memory \$mem --rdma_mpi T --n-steps 20 > $logs/\$kind-$N.out 2>&1
     rm -rf \$dir
 done

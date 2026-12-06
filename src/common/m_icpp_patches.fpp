@@ -21,18 +21,11 @@ module m_icpp_patches
     use m_helper
     use m_mpi_common
     use m_assign_variables
-    use m_mpi_common
     use m_variables_conversion
 
     implicit none
 
     private; public :: s_apply_icpp_patches
-
-#ifdef MFC_MIXED_PRECISION
-    integer, parameter :: pid_kind = 1  !< Kind of patch_id_fp: one byte per cell in mixed precision
-#else
-    integer, parameter :: pid_kind = kind(0)
-#endif
 
     real(wp)          :: x_centroid, y_centroid, z_centroid
     real(wp)          :: length_x, length_y, length_z
@@ -41,7 +34,7 @@ module m_icpp_patches
     real(wp)          :: eta                                 !< Pseudo volume fraction for patch boundary smoothing
     real(wp)          :: cart_y, cart_z
     type(bounds_info) :: x_boundary, y_boundary, z_boundary  !< Patch boundary locations in x, y, z
-    character(len=5)  :: istr                                !< string to store int to string result for error checking
+    character(len=5)  :: istr                                !< used by the @:Hardcoded*D() macro expansions
 
 contains
 
@@ -386,8 +379,11 @@ contains
                     ! Updating the patch identities bookkeeping variable
                     if (1._wp - eta < sgm_eps) patch_id_fp(i, j, 0) = patch_id
 
-                    q_prim_vf(eqn_idx%alf)%sf(i, j, &
-                              & 0) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp)**2._wp)
+                    ! eqn_idx%alf is the void fraction only with Euler-Euler bubbles; otherwise it is alpha_rho(1)
+                    if (bubbles_euler) then
+                        q_prim_vf(eqn_idx%alf)%sf(i, j, &
+                                  & 0) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp)**2._wp)
+                    end if
                 end if
             end do
         end do
@@ -430,7 +426,12 @@ contains
         do k = 0, g%p
             do j = 0, g%n
                 do i = 0, g%m
-                    myr = sqrt((g%x_cc(i) - x_centroid)**2 + (g%y_cc(j) - y_centroid)**2)
+                    if (grid_geometry == 3) then
+                        call s_convert_cylindrical_to_cartesian_coord(g%y_cc(j), g%z_cc(k))
+                    else
+                        cart_y = g%y_cc(j)
+                    end if
+                    myr = sqrt((g%x_cc(i) - x_centroid)**2 + (cart_y - y_centroid)**2)
 
                     if (myr <= radius + thickness/2._wp .and. myr >= radius - thickness/2._wp &
                         & .and. patch_icpp(patch_id)%alter_patch(patch_id_fp(i, j, k))) then
@@ -444,8 +445,12 @@ contains
                         ! Updating the patch identities bookkeeping variable
                         if (1._wp - eta < sgm_eps) patch_id_fp(i, j, k) = patch_id
 
-                        q_prim_vf(eqn_idx%alf)%sf(i, j, &
-                                  & k) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp)**2._wp)
+                        ! eqn_idx%alf is the void fraction only with Euler-Euler bubbles; otherwise it is alpha_rho(1)
+                        if (bubbles_euler) then
+                            q_prim_vf(eqn_idx%alf)%sf(i, j, &
+                                      & k) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp) &
+                                      & **2._wp)
+                        end if
                     end if
                 end do
             end do

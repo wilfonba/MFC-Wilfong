@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 <%namespace name="helpers" file="helpers.mako"/>
+<%! rdma_mpi_default = True %>
 
 % if engine == 'batch':
 #SBATCH --nodes=${nodes}
@@ -34,17 +35,19 @@ ${helpers.template_prologue()}
 ok ":) Loading modules:\n"
 cd "${MFC_ROOT_DIR}"
 % if engine == 'batch':
-. ./mfc.sh load -c famd -m ${'g' if gpu_enabled else 'c'}
+. ./mfc.sh load -c fcce -m ${'g' if gpu_enabled else 'c'}
 % endif
 cd - > /dev/null
 echo
 
 % if gpu_enabled:
-    export MPICH_GPU_SUPPORT_ENABLED=1
-    #export GTL_ENABLE_HSA_IPC_SIGNAL_CACHE=1 # Cray MPICH 9.1.0 onwards; optional, but recommended
-    #export HSA_ENABLE_IPC_MODE_LEGACY=1
+    export MPICH_GPU_SUPPORT_ENABLED=${'$'}{MPICH_GPU_SUPPORT_ENABLED:-1}
 % else:
     export MPICH_GPU_SUPPORT_ENABLED=0
+% endif
+
+% if unified:
+    export CRAY_ACC_USE_UNIFIED_MEM=1
 % endif
 
 ulimit -s unlimited
@@ -53,9 +56,8 @@ ulimit -s unlimited
     ${helpers.run_prologue(target)}
 
     % if engine == 'batch':
-        # Broadcast binary to compute nodes; libraries load from their install paths, since an HSA runtime loaded from a
-        # --send-libs copy breaks multi-node GPU runs (OpenMP image load, GPU-aware MPI)
-        sbcast --send-libs=no -pf ${target.get_install_binpath(case)} /mnt/bb/$USER/${target.name}
+        # Broadcast binary to compute nodes
+        sbcast --send-libs -pf ${target.get_install_binpath(case)} /mnt/bb/$USER/${target.name}
     % endif
 
     % if not mpi:
@@ -68,7 +70,10 @@ ulimit -s unlimited
             % if gpu_enabled:
                 --gpus-per-task 1 --gpu-bind closest                 \
             % endif
-            ${profiler} "${target.get_install_binpath(case)}")
+            % if target.name == 'simulation':
+                ${profiler} \
+            % endif
+            "${target.get_install_binpath(case)}")
         % else:
             ${profiler} "/mnt/bb/$USER/${target.name}")
         % endif

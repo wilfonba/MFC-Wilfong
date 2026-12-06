@@ -296,7 +296,7 @@ contains
         integer, dimension(MPI_STATUS_SIZE)  :: status
         integer(KIND=MPI_OFFSET_KIND)        :: disp
         integer(KIND=MPI_OFFSET_KIND)        :: m_MOK, n_MOK, p_MOK
-        integer(KIND=MPI_OFFSET_KIND)        :: WP_MOK, var_MOK
+        integer(KIND=MPI_OFFSET_KIND)        :: STP_MOK, var_MOK
         integer(KIND=MPI_OFFSET_KIND)        :: MOK
         character(LEN=path_len + 2*name_len) :: file_loc
         logical                              :: file_exist
@@ -307,7 +307,6 @@ contains
         ! Downsampled data variables
         integer :: m_ds, n_ds, p_ds
         integer :: m_glb_ds, n_glb_ds, p_glb_ds
-        integer :: m_glb_read, n_glb_read, p_glb_read  !< data size of read
 
         allocate (x_cb_glb(-1:m_glb))
         allocate (y_cb_glb(-1:n_glb))
@@ -317,13 +316,13 @@ contains
         inquire (FILE=trim(file_loc), EXIST=file_exist)
 
         if (down_sample) then
-            m_ds = int((m + 1)/3) - 1
-            n_ds = int((n + 1)/3) - 1
-            p_ds = int((p + 1)/3) - 1
+            m_ds = int((m + 1)/down_sample_factor) - 1
+            n_ds = int((n + 1)/down_sample_factor) - 1
+            p_ds = int((p + 1)/down_sample_factor) - 1
 
-            m_glb_ds = int((m_glb + 1)/3) - 1
-            n_glb_ds = int((n_glb + 1)/3) - 1
-            p_glb_ds = int((p_glb + 1)/3) - 1
+            m_glb_ds = int((m_glb + 1)/down_sample_factor) - 1
+            n_glb_ds = int((n_glb + 1)/down_sample_factor) - 1
+            p_glb_ds = int((p_glb + 1)/down_sample_factor) - 1
         end if
 
         if (file_exist) then
@@ -406,49 +405,29 @@ contains
 
                 if (down_sample) then
                     data_size = (m_ds + 3)*(n_ds + 3)*(p_ds + 3)
-                    m_glb_read = m_glb_ds + 1
-                    n_glb_read = n_glb_ds + 1
-                    p_glb_read = p_glb_ds + 1
                 else
                     data_size = (m + 1)*(n + 1)*(p + 1)
-                    m_glb_read = m_glb + 1
-                    n_glb_read = n_glb + 1
-                    p_glb_read = p_glb + 1
                 end if
                 call s_check_restart_file_size(ifile, file_loc, int(data_size, MPI_OFFSET_KIND)*int(storage_size(0._stp)/8, &
                                                & MPI_OFFSET_KIND)*nvars_MOK)
 
-                m_MOK = int(m_glb_read + 1, MPI_OFFSET_KIND)
-                n_MOK = int(m_glb_read + 1, MPI_OFFSET_KIND)
-                p_MOK = int(m_glb_read + 1, MPI_OFFSET_KIND)
-                WP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
-                MOK = int(1._wp, MPI_OFFSET_KIND)
-
                 if (bubbles_euler .or. hypoelasticity) then
                     do i = 1, sys_size
-                        var_MOK = int(i, MPI_OFFSET_KIND)
-
                         call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
                     end do
                     ! Read pb and mv for non-polytropic qbmm
                     if (qbmm .and. .not. polytropic) then
                         do i = sys_size + 1, sys_size + 2*nb*nnode
-                            var_MOK = int(i, MPI_OFFSET_KIND)
-
                             call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
                         end do
                     end if
                 else
                     if (down_sample) then
                         do i = 1, sys_size
-                            var_MOK = int(i, MPI_OFFSET_KIND)
-
                             call MPI_FILE_READ(ifile, q_cons_temp(i)%sf, data_size*mpi_io_type, mpi_io_p, status, ierr)
                         end do
                     else
                         do i = 1, sys_size
-                            var_MOK = int(i, MPI_OFFSET_KIND)
-
                             call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
                         end do
                     end if
@@ -485,14 +464,14 @@ contains
                 m_MOK = int(m_glb + 1, MPI_OFFSET_KIND)
                 n_MOK = int(n_glb + 1, MPI_OFFSET_KIND)
                 p_MOK = int(p_glb + 1, MPI_OFFSET_KIND)
-                WP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
+                STP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
                 MOK = int(1._wp, MPI_OFFSET_KIND)
-                call s_check_restart_file_size(ifile, file_loc, m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*nvars_MOK)
+                call s_check_restart_file_size(ifile, file_loc, m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*nvars_MOK)
 
                 if (bubbles_euler .or. hypoelasticity) then
                     do i = 1, sys_size
                         var_MOK = int(i, MPI_OFFSET_KIND)
-                        disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                        disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
                         call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
                         call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
@@ -501,7 +480,7 @@ contains
                     if (qbmm .and. .not. polytropic) then
                         do i = sys_size + 1, sys_size + 2*nb*nnode
                             var_MOK = int(i, MPI_OFFSET_KIND)
-                            disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                            disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
                             call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
                             call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
@@ -511,7 +490,7 @@ contains
                     do i = 1, sys_size
                         var_MOK = int(i, MPI_OFFSET_KIND)
 
-                        disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                        disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
                         call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
                         call MPI_FILE_READ_ALL(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
@@ -749,9 +728,9 @@ contains
         call s_mpi_barrier()
 
         if (num_procs > 1) then
-            call mpi_bcast_time_step_values(proc_time, time_avg)
+            call s_mpi_gather_time_step_values(proc_time, time_avg)
 
-            call mpi_bcast_time_step_values(io_proc_time, io_time_avg)
+            call s_mpi_gather_time_step_values(io_proc_time, io_time_avg)
         end if
 
         if (proc_rank == 0) then
@@ -869,8 +848,10 @@ contains
             call s_write_data_files(q_cons_ts(stor)%vf, q_T_sf, q_prim_vf, save_count, bc_type)
         end if
 
-        ! Write IB kinematic state for restart
+        if (cfl_dt .and. .not. ib) call s_write_restart_time(save_count)
+        ! Write IB kinematic state for restart (its records carry the time)
         if (ib) call s_write_ib_state_file(save_count)
+        if (ib) call s_write_inj_port_state(save_count)
         if (ib .and. amr .and. chemistry .and. chem_params%diffusion) call s_amr_ib_tcond_restart(save_count, .true.)
         if (ib .and. ib_surface_wrt) call s_write_ib_surface(save_count)
         ! Fine-level AMR restart file (current box + intersection-local fine state) alongside the level-0 restart
@@ -904,9 +885,10 @@ contains
         logical                               :: amr_restored
 
         call s_initialize_global_parameters_module()
-        ! Start time; a CFL-mode restart replaces the nominal t_save*n_start with the saved time (s_read_ib_restart_data)
+        ! Start time; a CFL-mode restart replaces the nominal t_save*n_start with the saved time (IB runs: s_read_ib_restart_data)
         if (cfl_dt) then
             mytime = t_save*n_start
+            if (n_start > 0 .and. .not. ib) call s_read_restart_time()
         else
             mytime = t_step_start*dt
         end if
@@ -959,12 +941,12 @@ contains
         call s_initialize_derived_variables_module()
         call s_initialize_time_steppers_module()
 
-        call s_initialize_boundary_common_module(use_dirichlet_buffers=.true.)
+        call s_initialize_boundary_common_module(use_dirichlet_buffers=.true., primitive_ghosts=.true.)
 
         if (down_sample) then
-            m_ds = int((m + 1)/3) - 1
-            n_ds = int((n + 1)/3) - 1
-            p_ds = int((p + 1)/3) - 1
+            m_ds = int((m + 1)/down_sample_factor) - 1
+            n_ds = int((n + 1)/down_sample_factor) - 1
+            p_ds = int((p + 1)/down_sample_factor) - 1
 
             allocate (q_cons_temp(1:sys_size))
             do i = 1, sys_size
@@ -1037,6 +1019,7 @@ contains
             end if
             call s_build_ib_neighborhood()
             call s_ibm_setup()
+            call s_inj_port_restart(merge(n_start, t_step_start, cfl_dt .and. n_start > 0))
             ! the wall conduction temperature of the last stage, which the saved state cannot reproduce
             if (chemistry .and. chem_params%diffusion .and. merge(n_start, t_step_start, &
                 & cfl_dt) > 0) call s_read_ib_conduction_temperature(merge(n_start, t_step_start, cfl_dt))
@@ -1567,6 +1550,13 @@ contains
         ib_patch%burn_rate_exp = 0._wp
         ib_patch%mass_bank = 0._wp
         ib_patch%burn_rate_pref = 0._wp
+        ib_patch%inj_fluid = 0
+        ib_patch%inj_rho = 0._wp
+        ib_patch%inj_radius = 0._wp
+        ib_patch%inj_center = 0._wp
+        ib_patch%inj_profile = 0
+        ib_patch%inj_swirl = 0._wp
+        ib_patch%inj_tau = 0._wp
         ! Selector for the prescribed-kinematics block; zero leaves the eleven kin_* reals unread.
         ib_patch%kin_model = 0
 
@@ -1586,7 +1576,7 @@ contains
         character(len=path_len + 2*name_len)                 :: file_loc
         integer                                              :: i, ios, file_unit, gbl_id, n_records, rec_bytes
         integer(kind=8)                                      :: file_size
-        real(wp)                                             :: ib_buf(ib_state_nfields), t_rst, t_rst_glb
+        real(wp)                                             :: ib_buf(ib_state_nfields), t_rst
         character(len=10)                                    :: t_step_string
 
         moving_immersed_boundary_flag = any(patch_ib(1:num_ibs)%moving_ibm /= 0) &
@@ -1667,15 +1657,64 @@ contains
         num_local_ibs = num_ibs
 
         ! A CFL-mode save lands past t_save*n_start; resume from the time it was written at (ranks may hold no record)
-        if (cfl_dt .and. t_step > 0) then
-            t_rst_glb = t_rst
-#ifdef MFC_MPI
-            call s_mpi_allreduce_max(t_rst, t_rst_glb)
-#endif
-            if (t_rst_glb > 0._wp) mytime = t_rst_glb
-        end if
+        if (cfl_dt .and. t_step > 0) call s_set_restart_time(t_rst)
 
     end subroutine s_read_ib_restart_data
+
+    !> CFL mode: rank 0 records the time a save was written at, which lands past t_save*save_count
+    impure subroutine s_write_restart_time(save_count)
+
+        integer, intent(in)     :: save_count
+        character(len=path_len) :: file_loc
+        integer                 :: file_unit
+
+        if (proc_rank /= 0) return
+        call s_create_directory(trim(case_dir) // '/restart_data')
+        write (file_loc, '(A,I0,A)') trim(case_dir) // '/restart_data/time_', save_count, '.dat'
+        open (newunit=file_unit, file=trim(file_loc), form='unformatted', access='stream', status='replace')
+        write (file_unit) mytime
+        close (file_unit)
+
+    end subroutine s_write_restart_time
+
+    !> CFL mode: resume from the time save n_start was written at (s_write_restart_time)
+    impure subroutine s_read_restart_time()
+
+        character(len=path_len) :: file_loc
+        integer                 :: file_unit, ios
+        real(wp)                :: t_rst
+
+        t_rst = -huge(1._wp)
+        if (proc_rank == 0) then
+            write (file_loc, '(A,I0,A)') trim(case_dir) // '/restart_data/time_', n_start, '.dat'
+            open (newunit=file_unit, file=trim(file_loc), form='unformatted', access='stream', status='old', action='read', &
+                  & iostat=ios)
+            if (ios == 0) then
+                read (file_unit, iostat=ios) t_rst
+                close (file_unit)
+            end if
+            if (ios /= 0) then
+                t_rst = -huge(1._wp)
+                print '(A)', 'WARNING: ' // trim(file_loc) // ' not found; restarting from t = t_save*n_start'
+            end if
+        end if
+        call s_set_restart_time(t_rst)
+
+    end subroutine s_read_restart_time
+
+    !> Set mytime to the largest saved time over ranks (-huge on a rank holding no record); none keeps t_save*n_start
+    impure subroutine s_set_restart_time(t_rst)
+
+        real(wp), intent(in) :: t_rst
+        real(wp)             :: t_glb
+
+        t_glb = t_rst
+#ifdef MFC_MPI
+        call s_mpi_allreduce_max(t_rst, t_glb)
+#endif
+        if (t_glb > 0._wp) mytime = t_glb
+
+    end subroutine s_set_restart_time
 
     !> ib_mass_relax = -1 (default): N = 30 for a moving body, else 0 (a fixed body leaks little, and the slip-wall N = 1 costs too
     !! much on some GPUs to be a default). It is 0 wherever an explicit value is refused (cyl_coord, igr, bubbles, model_eqns /= 2,

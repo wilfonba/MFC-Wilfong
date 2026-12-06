@@ -32,7 +32,7 @@ contains
 
         $:GPU_ROUTINE(function_name='s_compute_capillary_rho', parallelism='[seq]', cray_inline=True)
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
@@ -57,7 +57,8 @@ contains
         real(wp)            :: fltr_dtheta
         integer             :: Nfq
 
-        if (grid_geometry == 3) then
+        if (grid_geometry == 3 .and. bc_y%beg < 0) then
+            ! Only the rank holding the axis filters its first rings (s_apply_fourier_filter)
             if (k == 0) then
                 fltr_dtheta = 2._wp*pi*y_cb(0)/3._wp
             else if (k <= fourier_rings) then
@@ -66,6 +67,8 @@ contains
             else
                 fltr_dtheta = y_cb(k - 1)*dz(l)
             end if
+        else if (grid_geometry == 3) then
+            fltr_dtheta = y_cb(k - 1)*dz(l)
         else
             fltr_dtheta = 0._wp
         end if
@@ -111,8 +114,8 @@ contains
 
         type(scalar_field), intent(in), dimension(sys_size) :: q_prim_vf
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), intent(inout), dimension(3) :: alpha, alpha_rho
-            real(wp), intent(inout), dimension(3) :: vel
+            real(wp), intent(inout), dimension(amd_num_fluids_max) :: alpha, alpha_rho
+            real(wp), intent(inout), dimension(num_dims_max)       :: vel
         #:else
             real(wp), intent(inout), dimension(num_fluids) :: alpha, alpha_rho
             real(wp), intent(inout), dimension(num_vels)   :: vel
@@ -164,7 +167,7 @@ contains
         type(scalar_field), intent(in)                      :: q_T_sf
         real(wp), intent(in)                                :: pres, rho
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
@@ -231,7 +234,7 @@ contains
         real(wp), dimension(2), intent(in)        :: Re_l
         real(wp), intent(in)                      :: Dth
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
@@ -339,7 +342,7 @@ contains
         real(wp), dimension(2), intent(in)        :: Re_l
         real(wp), intent(in)                      :: Dth
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif

@@ -287,6 +287,11 @@ The six-equation model allows pressure disequilibrium between phases (\cite Saur
 \f[p_I = \frac{z_2\,p_1 + z_1\,p_2}{z_1 + z_2}, \qquad z_i = \rho_i\,c_i\f]
 
 Infinite pressure relaxation is applied at each Runge-Kutta stage to drive toward pressure equilibrium.
+It solves \f$\sum_k \alpha_k \rho_k / \rho_k^s(p) = 1\f$ by Newton's method, where \f$\rho_k^s(p)\f$ is phase \f$k\f$'s density on its isentrope at \f$p\f$.
+For a state-dependent equation of state (`mie_gruneisen`, `jwl`, `vinet`), \f$\rho_k^s\f$ is itself found by an inner Newton iteration on the isentrope (closed form for a reference curve that is an isentrope with constant \f$\Gamma_G\f$, RK4-integrated otherwise).
+The inner iteration stops when a step changes the density by at most \f$10^4\f$ machine epsilon of itself, limits each step to a factor 1.5 in density, and is capped at 16 iterations.
+A cell in which either iteration stops on its cap keeps the last iterate and is counted, and the run ends with one line giving the count and the worst residual.
+A non-positive or non-finite phasic density stops the run.
 
 **Mixture speed of sound:**
 
@@ -708,13 +713,19 @@ In component form, with \f$\hat{w}_i = (\partial c / \partial x_i) / \|\nabla c\
 
 \f[\Omega_{xx} = -\sigma\,(\hat{w}_y^2 + \hat{w}_z^2)\,\|\nabla c\|, \qquad \Omega_{xy} = \sigma\,\hat{w}_x\,\hat{w}_y\,\|\nabla c\|\f]
 
-The capillary stress divergence is added to the momentum and energy equations. The total energy equation becomes
+The capillary stress divergence is added to the momentum equation, \f$\partial(\rho\mathbf{u})/\partial t + \nabla\cdot(\rho\mathbf{u}\otimes\mathbf{u} + p\mathbf{I} + \boldsymbol{\Omega} - \boldsymbol{\tau}^v) = 0\f$. In the model's total energy, which includes the capillary mixture energy
+
+\f[\varepsilon_0 = \sigma\,\|\nabla c\|\f]
+
+the energy equation is
 
 \f[\frac{\partial (\rho E + \varepsilon_0)}{\partial t} + \nabla \cdot \bigl[(\rho E + \varepsilon_0 + p)\,\mathbf{u} + (\boldsymbol{\Omega} - \boldsymbol{\tau}^v) \cdot \mathbf{u}\bigr] = 0\f]
 
-**Capillary mixture energy:**
+MFC's energy variable is \f$\rho E\f$ without \f$\varepsilon_0\f$ (the pressure is computed from it), and it takes the capillary force's work on the motion:
 
-\f[\varepsilon_0 = \sigma\,\|\nabla c\|\f]
+\f[\frac{\partial (\rho E)}{\partial t} + \nabla \cdot \bigl[(\rho E + p)\,\mathbf{u} - \boldsymbol{\tau}^v \cdot \mathbf{u}\bigr] = -(\nabla\cdot\boldsymbol{\Omega})\cdot\mathbf{u}\f]
+
+so the capillary terms leave the internal energy unchanged, as in the model. The work is evaluated with the cell velocity that receives the force. A face flux \f$\boldsymbol{\Omega}\cdot\mathbf{u}\f$ with the Riemann face velocities differs from it wherever the face and cell velocities differ, as across a diffuse interface at its Laplace pressure jump, and the difference heated or cooled the interface cells. The work term is non-conservative, so the jump conditions of a shock inside the interface band depend on the discretisation; the effect is small unless the Weber number is of order one.
 
 ---
 
@@ -937,9 +948,9 @@ HLLC is a four-state solver that resolves the contact discontinuity. The star-st
 
 \f[p_L^* = p_R^* = p^*, \qquad u_L^* = u_R^* = u^*\f]
 
-#### Exact (`riemann_solver = 3`)
+#### Lax-Friedrichs (`riemann_solver = 5`)
 
-Iterative exact Riemann solver.
+Lax-Friedrichs flux, an HLL-type flux with symmetric wave speeds \f$S_R = -S_L = \max(|\mathbf{u}_L|, |\mathbf{u}_R|) + \max(c_L, c_R)\f$.
 
 #### HLLD (`riemann_solver = 4`, MHD or hypoelasticity)
 

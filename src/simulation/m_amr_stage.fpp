@@ -20,7 +20,7 @@ module m_amr_stage
     use m_variables_conversion, only: s_convert_primitive_to_conservative_variables, s_initialize_mv, s_initialize_pb
     use m_mpi_common, only: s_mpi_allreduce_sum
     use m_igr, only: jac
-    use m_projection, only: s_projection_apply
+    use m_projection, only: s_projection_apply, proj_phase_system
     use m_amr
     use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_pose_begin, s_amr_ib_pose
     use m_ibm, only: s_correct_ib_subcycle_impulse, ib_dt_frac
@@ -495,17 +495,22 @@ contains
         type(scalar_field), intent(inout)                          :: q_T_sf
         real(wp), dimension(4), intent(in)                         :: rkc
         integer, intent(in)                                        :: stage, phase
-        integer                                                    :: kk, nb
+        integer                                                    :: kk, nb, ll, lev
 
         call s_amr_refresh_my_blocks()
         nb = amr_bat_n; amr_bat_n = 1  ! one block's extents in the frame, not a batch slab
-        do kk = 1, amr_n_my
-            call s_amr_select_slot(amr_my_blk(kk))
-            call s_amr_fine_enter()
-            amr_in_fine_advance = .true.
-            call s_projection_apply(amr_cons_br, bc_type, pb_in, mv_in, q_T_sf, rkc, stage, phase)
-            amr_in_fine_advance = .false.
-            call s_amr_fine_leave()
+        ! A parent takes its children's edge faces: systems are built finest level first, corrections coarsest first
+        do ll = 1, amr_num_levels
+            lev = merge(amr_num_levels + 1 - ll, ll, phase == proj_phase_system)
+            do kk = 1, amr_n_my
+                if (amr_block_level(amr_my_blk(kk)) /= lev) cycle
+                call s_amr_select_slot(amr_my_blk(kk))
+                call s_amr_fine_enter()
+                amr_in_fine_advance = .true.
+                call s_projection_apply(amr_cons_br, bc_type, pb_in, mv_in, q_T_sf, rkc, stage, phase)
+                amr_in_fine_advance = .false.
+                call s_amr_fine_leave()
+            end do
         end do
         amr_bat_n = nb
         call s_amr_select_slot(1)  ! the next stage's coarse RHS captures creg into slot 1
@@ -588,7 +593,8 @@ contains
                 end do
                 call s_amr_ic_on_frame(q_ic, 0)
                 do i = 1, sys_size
-                    if (maxval(abs(q_ic(i)%sf - real(q_cons(i)%sf(0:m,0:n,0:p), wp))) > tol*maxval(abs(q_ic(i)%sf))) bad = 1._wp
+                    if (maxval(abs(real(q_ic(i)%sf, wp) - real(q_cons(i)%sf(0:m,0:n,0:p), wp))) > tol*maxval(abs(real(q_ic(i)%sf, &
+                        & wp)))) bad = 1._wp
                     deallocate (q_ic(i)%sf)
                 end do
             end if
@@ -611,12 +617,7 @@ contains
         type(ic_grid)                                          :: g
         integer                                                :: i
         real(wp)                                               :: rl
-
-#ifdef MFC_MIXED_PRECISION
-        integer(kind=1), allocatable, dimension(:,:,:) :: patch_id_fp
-#else
-        integer, allocatable, dimension(:,:,:) :: patch_id_fp
-#endif
+        integer(pid_kind), allocatable, dimension(:,:,:)       :: patch_id_fp
 
         g%m = m; g%n = n; g%p = p
         rl = real(amr_ref_ratio, wp)**lev

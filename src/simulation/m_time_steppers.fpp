@@ -37,8 +37,8 @@ module m_time_steppers
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
-    use m_amr_stage, only: s_amr_projection_fine, s_amr_fill_levels, s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_split_fine, &
-        & s_amr_igr_keep_sigma
+    use m_amr_stage, only: s_amr_projection_fine, s_amr_fill_levels, s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, &
+        & s_amr_subcycle_fine, s_amr_split_fine, s_amr_igr_keep_sigma
     use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_mass
     use m_amr_state, only: amr_q0, amr_q0s
     use m_amr_registers, only: s_amr_set_rk_table
@@ -240,6 +240,13 @@ contains
                     q_prim_ts2(i)%vf(j)%sf = 0._wp
                 end do
                 @:ACC_SETUP_VFs(q_prim_ts2(i))
+            end do
+
+            ! The device copies from @:ALLOCATE are uninitialised (ACC_SETUP_VFs's copyin finds them present): push the zeros
+            do i = 1, num_probe_ts
+                do j = 1, sys_size
+                    $:GPU_UPDATE(device='[q_prim_ts1(i)%vf(j)%sf, q_prim_ts2(i)%vf(j)%sf]')
+                end do
             end do
         end if
 
@@ -690,6 +697,7 @@ contains
             ! join the sum, and their release is restricted into the covered cells.
             if (amr .and. ib_mass_relax > 0) call s_amr_ib_mass(.false., amr_q0)
             if (ib_exchange) call s_update_ib_temperatures(dt, q_cons_ts(1)%vf)
+            if (inj_ctl) call s_inj_port_control(dt)
             if (ib_mass_relax > 0) then
                 call s_conserve_ib_mass(q_cons_ts(1)%vf, .false.)
                 if (amr) call s_amr_ib_mass(.true., amr_q0)
@@ -781,8 +789,8 @@ contains
         real(wp)                                      :: rho  !< Cell-avg. density
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3) :: vel               !< Cell-avg. velocity
-            real(wp), dimension(3) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
+            real(wp), dimension(num_dims_max)       :: vel               !< Cell-avg. velocity
+            real(wp), dimension(amd_num_fluids_max) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
         #:else
             real(wp), dimension(num_vels)   :: vel               !< Cell-avg. velocity
             real(wp), dimension(num_fluids) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
