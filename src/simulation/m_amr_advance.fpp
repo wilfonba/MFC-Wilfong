@@ -237,22 +237,29 @@ contains
 
         integer, intent(in)  :: s
         real(wp), intent(in) :: coefs(:,:)
-        integer              :: i, blo(3), bhi(3), loc_cur
+        integer              :: i, blo(3), bhi(3), loc_cur, lo(3), hi(3)
         logical              :: inside, moving_here
 
         if (.not. ib) return
         if (.not. amr_rank_owns_block .or. ib_poses_kept) return
-        moving_here = .false.
         ! A moving body must stay inside its block (an edge overlap would silently clip the forcing). Under dynamic regrid the
         ! expansion left margin max(amr_buf,4) and body + image-point stencil reach (2 coarse cells) must stay contained between
         ! regrids; on a static block only the body bbox must stay inside. Consecutive contained positions keep every sub-time
-        ! interpolate contained (boxes are convex in the linearly-moving corners).
+        ! interpolate contained (boxes are convex in the linearly-moving corners). The tiles of amr_weighted_decomp are one
+        ! block: a seam may cut a body, which must stay inside the block's coarse/fine faces (a face on the domain boundary is
+        ! not one), and every tile is rebuilt, since a body may also have left it or lie in its ghost cells only.
+        lo = amr_slots(amr_cur)%region%lo; hi = amr_slots(amr_cur)%region%hi
+        if (amr_weighted_decomp) then
+            lo = merge(-huge(1), amr_block_beg, amr_block_beg == 0)
+            hi = merge(huge(1), amr_block_end, amr_block_end == [m_glb, n_glb, p_glb])
+        end if
+        moving_here = amr_weighted_decomp .and. moving_immersed_boundary_flag
         if (any(patch_ib(1:num_ibs)%moving_ibm /= 0)) then
             do i = 1, num_ibs
                 if (patch_ib(i)%moving_ibm == 0) cycle
                 call s_amr_body_bbox(i, merge(2, 0, amr_regrid_int > 0), blo, bhi)
-                if (.not. f_amr_boxes_overlap(blo, bhi, amr_slots(amr_cur)%region%lo, amr_slots(amr_cur)%region%hi)) cycle
-                inside = all((blo >= amr_slots(amr_cur)%region%lo .and. bhi <= amr_slots(amr_cur)%region%hi) .or. .not. amr_dim)
+                if (.not. f_amr_boxes_overlap(blo, bhi, lo, hi)) cycle
+                inside = all((blo >= lo .and. bhi <= hi) .or. .not. amr_dim)
                 if (.not. inside) then
                     write (0, '(A,I0,A,3ES11.3,A,3ES11.3,A,6I6,A,6I6)') ' [amr] body ', i, ' at ', patch_ib(i)%x_centroid, &
                            & patch_ib(i)%y_centroid, patch_ib(i)%z_centroid, ' vel ', patch_ib(i)%vel(1:3), ' bbox(lo,hi) ', blo, &
@@ -274,7 +281,8 @@ contains
             loc_cur = amr_loc_of(amr_cur)
             call s_amr_br_load(loc_cur)
             call s_amr_br_stor(loc_cur, .true.)
-            if (ib_uncover_fill) call s_fill_uncovered_cells(amr_cons_br, amr_stor_br, amr_scr_prim_blk, .false.)
+            ! a tile's ghost cells hold the bodies its neighbours hold: fill them too, as level 0 does its halo
+            if (ib_uncover_fill) call s_fill_uncovered_cells(amr_cons_br, amr_stor_br, amr_scr_prim_blk, amr_weighted_decomp)
             ! a subcycled substep books at the coarse step's rate, as its faces do
             if (ib_exchange) call s_add_swept_cells(amr_cons_br, amr_stor_br, f_ib_swept_weight(s, coefs), dt/ib_dt_frac, .true.)
             call s_amr_br_store(loc_cur)
@@ -543,7 +551,7 @@ contains
         waits = .false.
         if (.not. (ib .and. moving_immersed_boundary_flag)) return
         if (amr_block_owner(blk) /= proc_rank) return
-        waits = f_ibm_fine_gps(blk) > 0
+        waits = f_ibm_fine_gps(blk) > 0 .or. amr_weighted_decomp  ! (every tile is rebuilt: s_amr_update_mib_fine)
         do i = 1, num_ibs
             if (waits) return
             if (patch_ib(i)%moving_ibm == 0) cycle

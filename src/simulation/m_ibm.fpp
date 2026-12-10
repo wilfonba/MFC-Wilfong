@@ -3154,6 +3154,9 @@ contains
         if (p == 0) gp_layers_z = 0
         ! only the cells the bodies can mark
         call s_get_ib_markers_bbox(lo, hi)
+        ! no body reaches this rank: an empty collapsed kernel costs seconds on NVHPC OpenACC
+        num_gps_out = 0
+        if (any(hi < lo)) return
         l1 = lo(1); u1 = hi(1); l2 = lo(2); u2 = hi(2); l3 = lo(3); u3 = hi(3)
 
         $:GPU_PARALLEL_LOOP(private='[i, j, k, ii, jj, kk, is_gp]', copy='[num_gps_local]', firstprivate='[gp_layers_z, l1, u1, &

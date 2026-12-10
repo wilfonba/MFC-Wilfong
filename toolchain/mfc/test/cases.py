@@ -7244,6 +7244,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             ib_slab.update({f"patch_icpp({i})%length_y": 1.0, f"patch_icpp({i})%vel(1)": u, f"patch_icpp({i})%vel(2)": 0.0, f"patch_icpp({i})%pres": pres, f"patch_icpp({i})%alpha_rho(1)": rho})
         ib_slab["patch_icpp(2)%alter_patch(1)"] = "T"
         circles = [(0.5, 0.5, 0.06), (0.5, 0.045, 0.04), (0.42, 0.955, 0.04), (0.5, 0.25, 0.05), (0.58, 0.99, 0.04)]
+        wd_tiles = {"amr_weighted_decomp": "T", "parallel_io": "T", "amr_max_grid_size": 0}
         for label, bc_y, nib, slab_mods, ppn in (
             ("slip wall -> 4 MPI Ranks", -15, 4, {}, 4),
             ("slip wall -> ratio 4", -15, 4, {"amr_ref_ratio": 4, "dt": 2.5e-4}, 1),
@@ -7252,10 +7253,22 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             # one tile per rank, cut along the weighted planes and owned by the rank beneath
             ("slip wall -> weighted decomposition -> 4 MPI Ranks", -15, 4, {"amr_weighted_decomp": "T", "parallel_io": "T", "amr_max_grid_size": 0}, 4),
             ("periodic -> weighted decomposition -> ratio 4 -> 6 MPI Ranks", -1, 5, {"amr_weighted_decomp": "T", "parallel_io": "T", "amr_max_grid_size": 0, "amr_ref_ratio": 4, "dt": 2.5e-4}, 6),
+            # moving bodies in those tiles (prescribed, then force-driven): cut by the seams and sweeping cells across them
+            ("slip wall -> weighted decomposition -> moving bodies -> 4 MPI Ranks", -15, 4, {**wd_tiles, "moving": 1, "t_step_stop": 4, "t_step_save": 4}, 4),
+            (
+                "periodic -> weighted decomposition -> force-driven bodies -> ratio 4 -> 6 MPI Ranks",
+                -1,
+                5,
+                {**wd_tiles, "moving": 2, "amr_ref_ratio": 4, "dt": 2.5e-4, "t_step_stop": 3, "t_step_save": 3},
+                6,
+            ),
         ):
+            moving = slab_mods.pop("moving", 0)
             mods = {**ib_slab, "bc_y%beg": bc_y, "bc_y%end": bc_y, "num_ibs": nib, **slab_mods}
             for i, (xc, yc, rad) in enumerate(circles[:nib], start=1):
                 mods.update({f"patch_ib({i})%geometry": 2, f"patch_ib({i})%x_centroid": xc, f"patch_ib({i})%y_centroid": yc, f"patch_ib({i})%radius": rad, f"patch_ib({i})%slip": "F"})
+                if moving:
+                    mods.update({f"patch_ib({i})%moving_ibm": moving, f"patch_ib({i})%mass": 50 * 3.14159 * rad**2, f"patch_ib({i})%vel(1)": 0.9 * (1 if i % 2 else -1), f"patch_ib({i})%vel(2)": 0.3})
             spec = ConvergenceSpec(runner=run_amr_check, case_path="", expected_order=0.0, tol=1.0e-8, params=mods)
             spec.extra_args = ["--steps", str(mods["t_step_stop"])] + (["--", "-n", str(ppn)] if ppn > 1 else [])
             cases.append(define_convergence_case(f"Convergence -> amr_check -> 2D -> block on the boundary -> tiled immersed bodies -> {label}", spec, ppn=ppn))

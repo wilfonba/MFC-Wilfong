@@ -430,13 +430,13 @@ module m_global_parameters
 
 contains
 
-    !> Is the static immersed-body block kept whole? Unless it is tiled (amr_max_grid_size, or one tile per rank with
-    !! amr_weighted_decomp) and every body is fixed: a tile seam may cut a fixed body (each tile's ghost cells hold the rest of it),
-    !! while a moving body must stay inside one block.
+    !> Is the static immersed-body block kept whole? Not with amr_weighted_decomp (one tile per rank, each owned by the rank beneath
+    !! it, which holds the bodies over it: a seam may cut a body, fixed or moving), nor with amr_max_grid_size when every body is
+    !! fixed (each tile's ghost cells hold the rest of a cut body). Otherwise a moving body must stay inside one block.
     pure logical function f_amr_ib_whole() result(whole)
 
-        whole = ib .and. amr .and. amr_regrid_int == 0
-        if (whole .and. (amr_max_grid_size > 0 .or. amr_weighted_decomp)) whole = any(patch_ib(1:num_ibs)%moving_ibm /= 0) &
+        whole = ib .and. amr .and. amr_regrid_int == 0 .and. .not. amr_weighted_decomp
+        if (whole .and. amr_max_grid_size > 0) whole = any(patch_ib(1:num_ibs)%moving_ibm /= 0) &
             & .or. any(particle_cloud(1:num_particle_clouds)%moving_ibm /= 0)
 
     end function f_amr_ib_whole

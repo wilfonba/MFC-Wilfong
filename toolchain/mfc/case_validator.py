@@ -2522,8 +2522,6 @@ class CaseValidator:
             self.prohibit(self.get("cyl_coord", "F") == "T", "amr_weighted_decomp does not support cylindrical coordinates")
             self.prohibit(self.get("fft_wrt", "F") == "T", "amr_weighted_decomp does not support fft_wrt")
             self.prohibit((self.get("amr_max_level") or 1) > 1, "amr_weighted_decomp supports one refined level (amr_max_level = 1)")
-            wd_moving = any(v not in (0, None) for k, v in self.params.items() if re.fullmatch(r"(patch_ib|particle_cloud)\(\d+\)%moving_ibm", k))
-            self.prohibit(self.get("ib", "F") == "T" and wd_moving, "amr_weighted_decomp cuts the block into one tile per rank, which needs every immersed body fixed")
 
         if not amr:
             return
@@ -2632,18 +2630,19 @@ class CaseValidator:
             # 3D cylindrical: the block spans the whole azimuth, and the scratch is sized for it (m_global_parameters). Only a
             # static immersed-body block is owned whole; any other is tiled to boxes the scratch holds.
             cyl3_theta = d == 3 and self.get("cyl_coord", "F") == "T"
-            # amr_max_grid_size tiles a static block of fixed bodies (a seam may cut a fixed body, not a moving one)
+            # amr_weighted_decomp tiles a static block (a seam may cut a body); amr_max_grid_size one of fixed bodies only
             ib_moving = any(v not in (0, None) for k, v in self.params.items() if re.fullmatch(r"(patch_ib|particle_cloud)\(\d+\)%moving_ibm", k))
             self.prohibit(
                 ib
                 and (amr_regrid_int or 0) == 0
-                and ((not amr_max_grid_size and self.get("amr_weighted_decomp", "F") != "T") or ib_moving)
+                and self.get("amr_weighted_decomp", "F") != "T"
+                and (not amr_max_grid_size or ib_moving)
                 and not cyl3_theta
                 and beg is not None
                 and end is not None
                 and glb[d] is not None
                 and rr * (end - beg + 1) - 1 > glb[d],
-                "amr fine extent of a static immersed-body block exceeds the base grid (module scratch is sized to the base); with fixed bodies, amr_max_grid_size tiles it",
+                "amr fine extent of a static immersed-body block exceeds the base grid (scratch is sized to the base); amr_weighted_decomp tiles it, as does amr_max_grid_size with fixed bodies",
             )
         self.check_amr_boundary(num_dims, glb)
         if ib:
@@ -2727,7 +2726,10 @@ class CaseValidator:
         self.prohibit((self.get("amr_regrid_int", 0) or 0) != 0, "an amr block on a domain boundary must be static (amr_regrid_int = 0)")
         self.prohibit((self.get("num_bc_patches", 0) or 0) > 0, "an amr block on a domain boundary does not support boundary patches (num_bc_patches > 0)")
         moving = any(v not in (0, None) for k, v in self.params.items() if re.fullmatch(r"(patch_ib|particle_cloud)\(\d+\)%moving_ibm", k))
-        self.prohibit(self.get("ib", "F") == "T" and moving, "an amr block on a domain boundary has not been verified with moving immersed bodies")
+        self.prohibit(
+            self.get("ib", "F") == "T" and moving and self.get("amr_weighted_decomp", "F") != "T",
+            "an amr block on a domain boundary supports moving immersed bodies only with amr_weighted_decomp",
+        )
         unverified = [k for k in AMR_BOUNDARY_UNVERIFIED if self.get(k, "F") == "T"]
         self.prohibit(bool(unverified), f"an amr block on a domain boundary has not been verified with {', '.join(unverified)} = T")
 
