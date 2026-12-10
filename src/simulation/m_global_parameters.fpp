@@ -430,6 +430,48 @@ module m_global_parameters
 
 contains
 
+    !> Is the static immersed-body block kept whole? Unless it is tiled (amr_max_grid_size, or one tile per rank with
+    !! amr_weighted_decomp) and every body is fixed: a tile seam may cut a fixed body (each tile's ghost cells hold the rest of it),
+    !! while a moving body must stay inside one block.
+    pure logical function f_amr_ib_whole() result(whole)
+
+        whole = ib .and. amr .and. amr_regrid_int == 0
+        if (whole .and. (amr_max_grid_size > 0 .or. amr_weighted_decomp)) whole = any(patch_ib(1:num_ibs)%moving_ibm /= 0) &
+            & .or. any(particle_cloud(1:num_particle_clouds)%moving_ibm /= 0)
+
+    end function f_amr_ib_whole
+
+    !> Largest level-0 extent along d of a block, where the inputs fix it (else 0: the decomposition sets it): amr_max_grid_size,
+    !! and for static blocks at most the block or, with amr_weighted_decomp, its largest part over one rank. With mine, 0 on a rank
+    !! that owns no block: under amr_weighted_decomp, one the static block does not lie over.
+    pure integer function f_amr_grid_cap(d, mine) result(cap)
+
+        integer, intent(in) :: d
+        logical, intent(in) :: mine
+        integer             :: c, e, ext, loc(3)
+
+        cap = amr_max_grid_size
+        if (amr_regrid_int /= 0 .or. f_amr_ib_whole()) return
+        ext = amr_block_end(d) - amr_block_beg(d) + 1
+        if (amr_weighted_decomp) then
+            loc = [m, n, p]
+            do e = 1, num_dims
+                if (mine .and. (amr_block_beg(e) > start_idx(e) + loc(e) .or. amr_block_end(e) < start_idx(e))) then
+                    cap = 0; return
+                end if
+            end do
+            ext = 0
+            do c = 0, merge(num_procs_x, merge(num_procs_y, num_procs_z, d == 2), d == 1) - 1
+                ext = max(ext, min(proc_off(c + 1, d) - 1, amr_block_end(d)) - max(proc_off(c, d), amr_block_beg(d)) + 1)
+            end do
+        else if (cap == 0) then
+            return
+        end if
+        if (cap > 0) ext = min(ext, cap)
+        cap = ext
+
+    end function f_amr_grid_cap
+
     !> Make block slot islot the working slot: set amr_cur and copy its stored mirrors (region, intersection, ownership) into the
     !! working globals the per-block machinery reads.
     subroutine s_amr_select_slot(islot)
@@ -699,6 +741,7 @@ contains
         amr_tag_var = 1
         amr_tag_species = 1
         amr_place_owner = .false.
+        amr_weighted_decomp = .false.
         amr_buf = 3
         amr_snap = 0
         amr_device_pack = .false.
@@ -1192,32 +1235,35 @@ contains
                                            & euler_lagrange, m, n, p, num_dims, igr, ib, fd_number, gp_layers)
         $:GPU_UPDATE(device='[idwint, idwbuff]')
 
-        ! Allocation bounds: the coarse subdomain, widened to hold a refined block when amr_max_grid_size pins one larger than it.
-        ! A pinned cap of C coarse cells is amr_ref_ratio*C - 1 fine cells plus the same ghost shell.
+        ! Allocation bounds: the coarse subdomain, widened to hold a refined block when the block cap is known and larger than it.
+        ! A cap of C coarse cells is amr_ref_ratio*C - 1 fine cells plus the same ghost shell.
         idwbuff_alloc = idwbuff
-        if (amr .and. amr_max_grid_size > 0) then
+        if (amr) then
             do i = 1, num_dims
-                idwbuff_alloc(i)%end = max(idwbuff(i)%end, amr_ref_ratio*amr_max_grid_size - 1 - idwbuff(i)%beg)
+                if (f_amr_grid_cap(i, .true.) > 0) idwbuff_alloc(i)%end = max(idwbuff(i)%end, amr_ref_ratio*f_amr_grid_cap(i, &
+                    & .true.) - 1 - idwbuff(i)%beg)
             end do
         end if
 
         if (amr) then
-            ! axisymmetric: each block advances alone, since its radial coordinates, WENO weights and axis rows are its own
-            if (cyl_coord) amr_bat_lim = 1
+            ! axisymmetric: each block advances alone, since its radial coordinates, WENO weights and axis rows are its own; one
+            ! tile per rank (amr_weighted_decomp without amr_max_grid_size) leaves nothing to stack
+            if (cyl_coord .or. (amr_weighted_decomp .and. amr_max_grid_size == 0)) amr_bat_lim = 1
             ! the batched fine advance runs one s_compute_rhs over up to amr_bat_lim same-extent blocks stacked along the last
             ! active dimension, each with its ghost shell: the scratch must hold that slab. A block is bounded by amr_maxc_fit
-            ! (m_amr): this rank's half-extent bounds it only without amr_max_grid_size, which caps the global half-extent.
+            ! (m_amr): the block cap, or this rank's half-extent where the decomposition sets it.
             block
                 integer :: sd, cap
                 sd = num_dims
-                select case (sd)
-                case (1); cap = merge(m_glb, m, amr_max_grid_size > 0)
-                case (2); cap = merge(n_glb, n, amr_max_grid_size > 0)
-                case default; cap = merge(p_glb, p, amr_max_grid_size > 0)
-                end select
-                cap = (cap + 1)/amr_ref_ratio
-                if (amr_max_grid_size > 0) cap = min(cap, amr_max_grid_size)
-                if (ib .and. amr_regrid_int == 0) cap = max(cap, amr_block_end(sd) - amr_block_beg(sd) + 1)
+                cap = f_amr_grid_cap(sd, .true.)
+                if (cap == 0 .and. .not. amr_weighted_decomp) then
+                    select case (sd)
+                    case (1); cap = (m + 1)/amr_ref_ratio
+                    case (2); cap = (n + 1)/amr_ref_ratio
+                    case default; cap = (p + 1)/amr_ref_ratio
+                    end select
+                end if
+                if (f_amr_ib_whole()) cap = max(cap, amr_block_end(sd) - amr_block_beg(sd) + 1)
                 ! 3D cylindrical: a block spans the whole azimuth (one rank holds it: num_procs_z = 1)
                 if (cyl_coord .and. p > 0) cap = max(cap, p + 1)
                 idwbuff_alloc(sd)%end = max(idwbuff_alloc(sd)%end, amr_bat_lim*(amr_ref_ratio*cap + 2*buff_size) - buff_size - 1)

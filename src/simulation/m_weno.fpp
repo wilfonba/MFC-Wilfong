@@ -18,7 +18,7 @@ module m_weno
     use m_nvtx
 
     private; public :: s_initialize_weno_module, s_finalize_weno_module, s_weno, s_pack_weno_input_arr, s_weno_fine_weights, &
-        & s_weno_update_coefficients_y
+        & s_weno_update_coefficients
 
     !> @name The cell-average variables that will be WENO-reconstructed unpacked into an array for performance
     !> @{
@@ -186,16 +186,22 @@ contains
 
     end subroutine s_initialize_weno_module
 
-    !> Recompute the y-direction coefficients for the installed grid: an AMR frame on a non-uniform radial grid (amr_cyl).
-    impure subroutine s_weno_update_coefficients_y()
+    !> Recompute direction d's coefficients for the installed grid: an AMR frame on a non-uniform radial grid (amr_cyl), or on a
+    !! stretched level 0, whose coefficients differ from the uniform block's.
+    impure subroutine s_weno_update_coefficients(d)
 
+        integer, intent(in)   :: d
         type(int_bounds_info) :: is
+        integer               :: ext(3)
 
-        if (.not. allocated(poly_coef_cbL_y)) return  ! not WENO, or 1D
-        is%beg = -buff_size; is%end = n + buff_size
-        call s_compute_weno_coefficients(2, is)
+        if (d == 1 .and. .not. allocated(poly_coef_cbL_x)) return  ! not WENO
+        if (d == 2 .and. .not. allocated(poly_coef_cbL_y)) return  ! or 1D
+        if (d == 3 .and. .not. allocated(poly_coef_cbL_z)) return
+        ext = [m, n, p]
+        is%beg = -buff_size; is%end = ext(d) + buff_size
+        call s_compute_weno_coefficients(d, is)
 
-    end subroutine s_weno_update_coefficients_y
+    end subroutine s_weno_update_coefficients
 
     !> Compute WENO polynomial coefficients, ideal weights, and smoothness indicators for a given direction
     subroutine s_compute_weno_coefficients(weno_dir, is)

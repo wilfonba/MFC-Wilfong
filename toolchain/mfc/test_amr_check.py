@@ -82,6 +82,20 @@ def test_depth_errors_compare_each_block_cell_with_the_mean_of_its_fine_cells():
     assert amr_check.depth_errors(off, coarse, block) == pytest.approx({0: 1.0 / scale, 1: 0.5 / scale})
 
 
+def test_a_block_face_on_the_domain_boundary_is_not_an_edge():
+    case = {**BASE, "amr_block_beg(1)": 12, "amr_block_end(1)": 36, "amr_block_beg(2)": 0, "amr_block_end(2)": 39}
+    assert amr_check.edges(case) == [(True, True), (False, False)]
+    assert amr_check.edges({**case, "amr_block_end(2)": 20}) == [(True, True), (False, True)]
+    block = [(2, 5), (0, 7)]
+    coarse = amr_check.restrict(_fine(lambda i, j: float(i + 10 * j)), block, 2)
+    off = {1: {**coarse[1], (3, 0): coarse[1][(3, 0)] + 1.0}}
+    scale = max(abs(v) for v in coarse[1].values())
+    assert amr_check.depth_errors(off, coarse, block)[0] == pytest.approx(1.0 / scale)
+    assert amr_check.depth_errors(off, coarse, block, [(True, True), (False, False)]) == pytest.approx({0: 0.0, 1: 1.0 / scale})
+    # no edge at all: every cell is core
+    assert amr_check.depth_errors(off, coarse, block, [(False, False)] * 2) == pytest.approx({8: 1.0 / scale})
+
+
 def test_verdict_needs_matching_initial_data_an_active_core_and_an_exact_core():
     ok = dict(initial={0: 0.0, 8: 0.0}, final={0: 1e-3, 8: 1e-14}, active={0: 0.2, 8: 0.1}, reach=7, tol=1e-8)
     assert amr_check.verdict(**ok)[0]

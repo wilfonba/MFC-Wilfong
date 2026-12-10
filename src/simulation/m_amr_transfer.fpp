@@ -400,6 +400,7 @@ contains
         amr_xchg_coarse_ghosts = bad_glb == 1
         amr_xchg_bad = 0
         call s_amr_build_cfl_map()  ! the block set changed
+        call s_amr_bnd_scan()
 
     end subroutine s_amr_reduce_xchg_flag
 

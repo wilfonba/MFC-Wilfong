@@ -1047,10 +1047,13 @@ Block-structured AMR places refined blocks over the base grid and rebuilds them 
 | `amr_subcycle`          | Logical | `amr_ref_ratio` steps per parent step on each refined level, any depth; `time_stepper = 2` or `3` (default F) |
 | `amr_prolong`           | Integer | Prolongation: 1 limited linear, 2 quartic with a positivity fallback (default 1) |
 | `amr_place_owner`       | Logical | Place each block on the rank owning most of its coarse cells (default F) |
+| `amr_weighted_decomp`   | Logical | Weight the rank cut planes by a static block's fine cells; one tile per rank (default F) |
 | `amr_snap`              | Integer | Regrid hysteresis in coarse cells, <= `amr_buf - 2`; under regrid only with `amr_max_level = 1` (default 0; set by the toolchain then) |
 | `amr_device_pack`       | Logical | Fused device pack/unpack of the coarse-patch exchange (default F; set by the toolchain for every AMR case) |
 
 Each save writes the block hierarchy and fine solution next to the level-0 restart data; a restart reads the block geometry from it, not from `amr_block_beg`/`amr_block_end`.
+
+The initial block lies a ghost-layer width (the reconstruction stencil) inside the domain. With `amr_regrid_int = 0` it may instead rest on a slip wall (`bc = -15`) or a reflective boundary (`bc = -2`), or span a periodic direction from cell 0 to the last cell.
 
 ### 8. Acoustic Source {#sec-acoustic-source}
 

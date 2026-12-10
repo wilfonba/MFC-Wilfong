@@ -66,6 +66,7 @@ contains
         amr_mesh_epoch = amr_mesh_epoch + 1
 
         call s_amr_init_axis()
+        call s_amr_init_bc()
         call s_amr_init_extents()
         call s_amr_init_report()
         call s_amr_scr_init()
@@ -100,6 +101,48 @@ contains
 
     end subroutine s_amr_init_axis
 
+    !> amr_bc_glb: each domain face's physical BC code, which only the ranks on that face hold (a periodic direction split across
+    !! ranks reads as neighbour ranks everywhere, hence periodic_bc).
+    impure subroutine s_amr_init_bc()
+
+        integer :: d, s, loc(3, 2)
+
+        loc = 0
+        #:for D, X, G in [(1, 'x', 'm_glb'), (2, 'y', 'n_glb'), (3, 'z', 'p_glb')]
+            if (amr_dim(${D}$)) then
+                if (amr_sidx(${D}$) == 0) loc(${D}$, 1) = min(bc_${X}$%beg, 0)
+                if (amr_sidx(${D}$) + amr_ext(${D}$) == ${G}$) loc(${D}$, 2) = min(bc_${X}$%end, 0)
+            end if
+        #:endfor
+        do d = 1, 3
+            do s = 1, 2
+                call s_mpi_allreduce_integer_min(loc(d, s), amr_bc_glb(d, s))
+                if (periodic_bc(d)) amr_bc_glb(d, s) = BC_PERIODIC
+            end do
+        end do
+
+    end subroutine s_amr_init_bc
+
+    !> May the static block of the case file rest on domain face s (1 beg, 2 end) in dim d? On a slip wall or reflective boundary,
+    !! or on a periodic one if it spans the direction (its two ends are then a fine-fine seam).
+    pure logical function f_amr_bnd_ok(d, s) result(ok)
+
+        integer, intent(in) :: d, s
+        integer             :: glb(3)
+
+        ok = .false.
+        glb = [m_glb, n_glb, p_glb]
+        if (amr_regrid_int /= 0 .or. cyl_coord) return
+        if (merge(amr_block_beg(d) /= 0, amr_block_end(d) /= glb(d), s == 1)) return
+        select case (amr_bc_glb(d, s))
+        case (BC_SLIP_WALL, BC_REFLECTIVE)
+            ok = .true.
+        case (BC_PERIODIC)
+            ok = amr_block_beg(d) == 0 .and. amr_block_end(d) == glb(d)
+        end select
+
+    end function f_amr_bnd_ok
+
     !> amr_cyl_g(j) = y_cc/dy and amr_cyl_h(j) = dy of global level-0 row j over the rows a patch reaches: mirrored below the axis,
     !! extended at the uniform spacing past the other edges (only ghost children read those).
     impure subroutine s_amr_init_cyl_weights()
@@ -128,27 +171,32 @@ contains
     !> Block caps and preallocation extents. buff_size is unknown at checker time, so the geometric aborts live here.
     impure subroutine s_amr_init_extents()
 
-        integer :: d, bad_loc, bad_glb, fit_d
+        integer :: d, bad_loc, bad_glb, fit_d, glb(3)
+        logical :: lo_ok, hi_ok
 
         call s_amr_compute_isect(amr_block_beg, amr_block_end)
 
-        ! the fine ghost shell and reflux outside cells must stay inside the global domain; a block may rest on the axis, and a 3D
-        ! cylindrical block spans the whole (periodic) azimuth
+        ! the fine ghost shell and reflux outside cells stay inside the global domain, except on the boundaries f_amr_bnd_ok
+        ! allows; a block may rest on the axis, and a 3D cylindrical block spans the whole (periodic) azimuth
         if (amr_cyl3 .and. (amr_block_beg(3) /= 0 .or. amr_block_end(3) /= p_glb)) then
             call s_mpi_abort('amr with 3D cylindrical coordinates: the block must span the whole azimuth (amr_block_beg(3) = 0, ' &
                              & // 'amr_block_end(3) = p)')
         end if
-        if (amr_block_beg(1) < buff_size .or. amr_block_end(1) > m_glb - buff_size .or. (n_glb > 0 .and. ((amr_block_beg(2) &
-            & < buff_size .and. .not. (amr_axis_bc /= 0 .and. amr_block_beg(2) == 0)) .or. amr_block_end(2) > n_glb - buff_size)) &
-            & .or. (p_glb > 0 .and. .not. amr_cyl3 .and. (amr_block_beg(3) < buff_size .or. amr_block_end(3) > p_glb - buff_size)) &
-            & ) then
-            call s_mpi_abort('amr block must lie at least buff_size cells inside the domain boundaries')
-        end if
+        glb = [m_glb, n_glb, p_glb]
+        do d = 1, num_dims
+            if (amr_cyl3 .and. d == 3) cycle
+            lo_ok = amr_block_beg(d) >= buff_size .or. f_amr_bnd_ok(d, &
+                                  & 1) .or. (d == 2 .and. amr_axis_bc /= 0 .and. amr_block_beg(2) == 0)
+            hi_ok = amr_block_end(d) <= glb(d) - buff_size .or. f_amr_bnd_ok(d, 2)
+            if (.not. (lo_ok .and. hi_ok)) call s_mpi_abort('amr block must lie at least buff_size cells inside each domain ' &
+                & // 'boundary; a static block (amr_regrid_int = 0) may instead rest on a slip-wall (-15) or reflective (-2) ' &
+                & // 'boundary, or span a periodic direction')
+        end do
 
-        ! The fine advance reuses solver scratch sized to the local grid, so a static IB block (never tiled) must fit a rank's local
+        ! The fine advance reuses solver scratch sized to the local grid, so a static IB block kept whole must fit a rank's local
         ! half-extent; other blocks are tiled to <= amr_maxc_fit.
         bad_loc = 0
-        if (ib .and. amr_regrid_int == 0) then
+        if (f_amr_ib_whole()) then
             if (amr_ref_ratio*(amr_block_end(1) - amr_block_beg(1) + 1) - 1 > m) bad_loc = 1
             if (n_glb > 0 .and. amr_ref_ratio*(amr_block_end(2) - amr_block_beg(2) + 1) - 1 > n) bad_loc = 1
             if (p_glb > 0 .and. amr_ref_ratio*(amr_block_end(3) - amr_block_beg(3) + 1) - 1 > p) bad_loc = 1
@@ -157,7 +205,8 @@ contains
         if (bad_glb == 1) then
             call s_mpi_abort('amr fine extent exceeds a rank local grid (solver scratch is local-sized): a static ' &
                              & // 'immersed-body block is owned whole and un-tiled, so it may cover at most about half of any ' &
-                             & // 'rank subdomain per dimension; shrink the body region or use fewer ranks')
+                             & // 'rank subdomain per dimension; shrink the body region, use fewer ranks, or (fixed bodies) set ' &
+                             & // 'amr_max_grid_size to tile it')
         end if
 
         ! max coarse block cells per dim; 1 for collapsed dims
@@ -168,8 +217,8 @@ contains
         amr_maxc_fit = amr_maxc
         do d = 1, num_dims
             call s_mpi_allreduce_integer_min((amr_ext(d) + 1)/amr_ref_ratio, fit_d)
-            if (amr_max_grid_size > 0) then
-                amr_maxc_fit(d) = min(amr_maxc(d), amr_max_grid_size)
+            if (f_amr_grid_cap(d, .false.) > 0) then
+                amr_maxc_fit(d) = min(amr_maxc(d), f_amr_grid_cap(d, .false.))
             else
                 amr_maxc_fit(d) = min(amr_maxc(d), fit_d)
             end if
@@ -178,8 +227,8 @@ contains
         if (amr_cyl3) then
             amr_maxc(3) = p_glb + 1; amr_maxc_fit(3) = p_glb + 1
         end if
-        ! a static immersed-body block is never tiled, so the cap holds it (the check above bounds it by every local grid)
-        if (ib .and. amr_regrid_int == 0) amr_maxc_fit = max(amr_maxc_fit, merge(amr_block_end - amr_block_beg + 1, 1, amr_dim))
+        ! a static immersed-body block kept whole: the cap holds it (the check above bounds it by every local grid)
+        if (f_amr_ib_whole()) amr_maxc_fit = max(amr_maxc_fit, merge(amr_block_end - amr_block_beg + 1, 1, amr_dim))
 
         ! max fine extents and buffered bounds
         max_f = merge(amr_ref_ratio*amr_maxc_fit - 1, 0, amr_dim)
@@ -259,24 +308,36 @@ contains
 
     end subroutine s_amr_init_coarse_patch
 
-    !> Place the initial block(s) and set their geometry. An IB block within amr_maxc_fit (always, when static) stays one block,
-    !! under dynamic regrid with the body-containment expansion regrid boxes get; other blocks are tiled to <= amr_maxc_fit (an IB
-    !! seed too: the start-up regrid carves the body blocks). Slot arrays are allocated lazily by s_amr_reconcile_slots.
+    !> Place the initial block(s) and set their geometry. An IB block within amr_maxc_fit (always, when f_amr_ib_whole) stays one
+    !! block, under dynamic regrid with the body-containment expansion regrid boxes get; other blocks are tiled to <= amr_maxc_fit
+    !! (an IB seed too: the start-up regrid carves the body blocks). Slot arrays are allocated lazily by s_amr_reconcile_slots.
     impure subroutine s_amr_init_first_blocks()
 
         type(t_box), allocatable :: tiled(:)
-        integer                  :: blk_lo(3), blk_hi(3), nt, capt, kk
+        integer                  :: blk_lo(3), blk_hi(3), nt, capt, kk, clo(3), chi(3), plo(3), phi(3), c1, c2, c3
         logical                  :: whole
 
         blk_lo = amr_block_beg; blk_hi = amr_block_end
-        whole = ib .and. all(blk_hi - blk_lo + 1 <= amr_maxc_fit .or. .not. amr_dim)
+        whole = ib .and. .not. amr_weighted_decomp .and. all(blk_hi - blk_lo + 1 <= amr_maxc_fit .or. .not. amr_dim)
         if (whole .and. amr_regrid_int > 0) call s_amr_expand_box_over_bodies(blk_lo, blk_hi)
         allocate (tiled(amr_max_blocks)); nt = 0; capt = 0
         if (whole) then
             nt = 1; tiled(1)%lo = blk_lo; tiled(1)%hi = blk_hi
+        else if (amr_weighted_decomp) then
+            ! cut at the rank planes first: each tile lies over one rank, which owns it (s_amr_assign_block_owners)
+            call s_amr_coord_range(blk_lo, blk_hi, clo, chi)
+            do c1 = clo(1), chi(1)
+                do c2 = clo(2), chi(2)
+                    do c3 = clo(3), chi(3)
+                        call s_amr_rank_interior(c1*num_procs_y*num_procs_z + c2*num_procs_z + c3, plo, phi)
+                        call s_amr_tile_box(max(blk_lo, plo), min(blk_hi, phi), tiled, nt, amr_max_blocks, capt)
+                    end do
+                end do
+            end do
         else
             call s_amr_tile_box(blk_lo, blk_hi, tiled, nt, amr_max_blocks, capt)
         end if
+        @:PROHIBIT(capt /= 0, "amr: the static block needs more tiles than amr_max_blocks")
         amr_num_blocks = nt
         ! set regions first: the owner assignment reads amr_region_*_all and s_set_amr_fine_geometry needs the owners
         do kk = 1, nt
@@ -289,6 +350,7 @@ contains
             call s_set_amr_fine_geometry(tiled(kk)%lo, tiled(kk)%hi)
         end do
         call s_amr_reduce_xchg_flag()
+        call s_amr_check_uniform()
         call s_amr_select_slot(1)  ! refresh the per-block mirrors
         deallocate (tiled)
 

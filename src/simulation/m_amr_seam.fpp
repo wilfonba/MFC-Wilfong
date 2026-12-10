@@ -209,7 +209,7 @@ contains
 
         integer                      :: xb, d, np, k, mx, pass, nm, im, jm, tb, td, nb
         integer                      :: plo(3), phi(3), rlo(3), rhi(3)
-        integer                      :: mb(3), md(3), clo(3)
+        integer                      :: mb(3), md(3), clo(3), glb(3)
         integer(kind=8), allocatable :: mkey(:)
         integer, allocatable         :: ord(:)
 
@@ -218,6 +218,7 @@ contains
         ! Blocks are disjoint and the seam fixes the neighbour's lo corner, so each (block, dim) needs one Morton binary
         ! search. Emission order (xb, then yb ascending) must match on all ranks or sends and recvs mismatch and deadlock.
         nb = max(amr_num_blocks, 1)
+        glb = [m_glb, n_glb, p_glb]
         allocate (mkey(nb), ord(nb))
         do k = 1, amr_num_blocks
             mkey(k) = f_morton(amr_region_lo_all(1, k), amr_region_lo_all(2, k), amr_region_lo_all(3, k))
@@ -233,6 +234,8 @@ contains
                 do d = 1, num_dims
                     clo = amr_region_lo_all(:,xb)
                     clo(d) = amr_region_hi_all(d, xb) + 1
+                    ! a block on the high face of a periodic direction: its high neighbour is the block on the low face
+                    if (amr_bc_glb(d, 2) == BC_PERIODIC .and. clo(d) > glb(d)) clo(d) = 0
                     call s_amr_seam_probe(xb, d, clo, mkey, ord, amr_num_blocks, mb, md, nm)
                 end do
                 ! ascending yb within xb (nm <= 3)
@@ -359,14 +362,14 @@ contains
     end subroutine s_amr_seam_round
 
     !> Finish the seam rounds: the faces, then (surface tension: the capillary gradient's transverse part at a seam reads the
-    !! corners, which both tiles must hold alike) the corners from the face ghosts, twice in 3D since an edge strip reads another
-    !! seam's corners.
+    !! corners, which both tiles must hold alike; a static immersed-body block: a seam may cut a body, whose image points read them)
+    !! the corners from the face ghosts, twice in 3D since an edge strip reads another seam's corners.
     impure subroutine s_amr_fine_fine_drain()
 
         integer :: idx, lo, hi, pass
 
         if (f_amr_wave_nreq(amr_wave_seam) == 0 .and. amr_sw_nsame == 0) return
-        do pass = 0, merge(merge(2, 1, p_glb > 0), 0, surface_tension)
+        do pass = 0, merge(merge(2, 1, p_glb > 0), 0, surface_tension .or. (ib .and. amr_regrid_int == 0))
             if (pass > 0) call s_amr_seam_round(buff_size)
             call s_amr_wave_wait(amr_wave_seam)
             do idx = 1, amr_wseam_rcv%nx

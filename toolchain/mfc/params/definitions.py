@@ -761,6 +761,7 @@ def _load():
     _r("amr_tag_var", INT)
     _r("amr_tag_species", INT)
     _r("amr_place_owner", LOG)
+    _r("amr_weighted_decomp", LOG)
     _r("amr_buf", INT)
     _r("amr_snap", INT)
     _r("amr_device_pack", LOG)
@@ -1620,8 +1621,6 @@ _nv(
     "alpha_bar",
     "rdma_mpi",
     "amr",
-    "amr_block_beg",
-    "amr_block_end",
     "amr_regrid_int",
     "amr_tag_eps",
     "amr_tag_abs",
@@ -1631,14 +1630,12 @@ _nv(
     "amr_buf",
     "amr_snap",
     "amr_device_pack",
-    "amr_subcycle",
     "amr_prolong",
     "amr_max_blocks",
     "amr_max_grid_size",
     "amr_max_level",
     "amr_cluster_eff",
     "amr_blocking_factor",
-    "amr_ref_ratio",
     "alf_factor",
     "num_igr_iters",
     "num_igr_warm_start_iters",
@@ -1649,9 +1646,12 @@ _nv(
     "nv_uvm_pref_gpu",
     "riemann_solver",
 )
-# post_process reads the `amr` flag (only) to overlay the refined fine blocks on the coarse
-# mesh; the fine-block geometry is recovered from the AMR restart file, not from these params.
-_nv(_SIM_POST, "amr")
+# post_process reads the `amr` flag to overlay the refined fine blocks on the coarse mesh (their geometry comes from the AMR
+# restart file); pre_process reads it to keep a stretched grid uniform under the static block.
+_nv(_ALL, "amr")
+# The rank decomposition weighted by a static block (amr_weighted_decomp) must be the same in every target: pre_process
+# writes per-rank boundary files that simulation and post_process read.
+_nv(_ALL, "amr_weighted_decomp", "amr_block_beg", "amr_block_end", "amr_subcycle", "amr_ref_ratio")
 _nv(
     _PRE,
     "x_domain",

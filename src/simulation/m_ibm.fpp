@@ -4452,11 +4452,9 @@ contains
         has_src_E = has_src .or. chem_params%diffusion
         dual_pass = hypo_nc_mode == hypo_nc_mode_dual_pass
         j0 = 0; k0 = 0; l0 = 0
-        if (.not. fine) then
-            if (idir == 1) j0 = -1
-            if (idir == 2) k0 = -1
-            if (idir == 3) l0 = -1
-        end if
+        if (idir == 1) j0 = -1
+        if (idir == 2) k0 = -1
+        if (idir == 3) l0 = -1
 
         ! Face (j, k, l) lies between that cell and the next one along idir
         $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, jn, kn, ln, ci, cj, ck, side, ib_id, ib_tmp, xp, yp, zp, g, area, &
@@ -4470,14 +4468,27 @@ contains
                     if (idir == 2) kn = k + 1
                     if (idir == 3) ln = l + 1
                     ! side = +1: body on the far side, the face flux enters it; -1: body on the near side, the flux leaves it
-                    side = 0
-                    if (jn <= m .and. kn <= n .and. ln <= p) then
+                    side = 0; ibm = 1
+                    if (fine) then
+                        ! a fine frame's face counts on the block (batch member ibm) whose own cells hold its fluid cell
+                        if (markers%sf(j, k, l) == 0 .and. markers%sf(jn, kn, ln) /= 0) then
+                            side = 1; fj = j; fk = k; fl = l
+                        else if (markers%sf(j, k, l) /= 0 .and. markers%sf(jn, kn, ln) == 0) then
+                            side = -1; fj = jn; fk = kn; fl = ln
+                        end if
+                        if (side /= 0) then
+                            ibm = 1 + (merge(fj, merge(fk, fl, sd == 2), sd == 1) + buff_size)/bw
+                            jl = fj - amr_bat_off(1, ibm); kl = fk - amr_bat_off(2, ibm); ll = fl - amr_bat_off(3, ibm)
+                            if (jl < 0 .or. kl < 0 .or. ll < 0 .or. jl > amr_bat_mext(1, ibm) .or. kl > amr_bat_mext(2, &
+                                & ibm) .or. ll > amr_bat_mext(3, ibm)) side = 0
+                        end if
+                    else if (jn <= m .and. kn <= n .and. ln <= p) then
                         if (markers%sf(j, k, l) == 0 .and. markers%sf(jn, kn, ln) /= 0) then
                             if (j >= 0 .and. k >= 0 .and. l >= 0) side = 1
                         else if (markers%sf(j, k, l) /= 0 .and. markers%sf(jn, kn, ln) == 0) then
                             side = -1
                         end if
-                    else if (.not. fine) then
+                    else
                         if (markers%sf(j, k, l) == 0 .and. markers%sf(jn, kn, ln) /= 0) side = 1
                     end if
                     if (side /= 0) then
@@ -4505,7 +4516,6 @@ contains
                                 r = 0._wp
                                 if (fine) then
                                     ! a batch member reads the leader's coordinates: its own are those at its local index, shifted
-                                    ibm = 1 + merge(j, merge(k, l, sd == 2), sd == 1)/bw
                                     jl = j - amr_bat_off(1, ibm); kl = k - amr_bat_off(2, ibm); ll = l - amr_bat_off(3, ibm)
                                     r(1) = merge(x_cb(jl), x_cc(jl), idir == 1) + amr_bat_xsh(1, &
                                       & ibm) - (patch_ib(ib_id)%x_centroid + real(xp, wp)*(glb_bounds(1)%end - glb_bounds(1)%beg))
@@ -5499,17 +5509,27 @@ contains
     !! base_ext = the user footprint in coarse cells). Called from s_initialize_ibm_module and s_ibm_alloc_fine.
     impure subroutine s_ibm_marker_bounds()
 
+        integer :: fine(3), d
+
+        ! tiled static blocks are bounded by the solver arrays; else the whole block at the deepest level
+
+        fine = [m_alloc, n_alloc, p_alloc]
+        if (amr_regrid_int /= 0 .or. f_amr_ib_whole()) then
+            do d = 1, 3
+                fine(d) = amr_ref_ratio**amr_max_level*(amr_block_end(d) - amr_block_beg(d) + 1) - 1
+            end do
+        end if
         mkr_lo(1) = -buff_size
-        mkr_hi(1) = max(m, amr_ref_ratio**amr_max_level*(amr_block_end(1) - amr_block_beg(1) + 1) - 1) + buff_size
+        mkr_hi(1) = max(m, fine(1)) + buff_size
         mkr_lo(2) = -buff_size
         if (n_glb > 0) then
-            mkr_hi(2) = max(n, amr_ref_ratio**amr_max_level*(amr_block_end(2) - amr_block_beg(2) + 1) - 1) + buff_size
+            mkr_hi(2) = max(n, fine(2)) + buff_size
         else
             mkr_hi(2) = n + buff_size
         end if
         if (p > 0) then
             mkr_lo(3) = -buff_size
-            mkr_hi(3) = max(p, amr_ref_ratio**amr_max_level*(amr_block_end(3) - amr_block_beg(3) + 1) - 1) + buff_size
+            mkr_hi(3) = max(p, fine(3)) + buff_size
         else
             mkr_lo(3) = 0; mkr_hi(3) = 0
         end if
@@ -5524,7 +5544,9 @@ contains
         integer             :: islot
 
         call s_ibm_marker_bounds()
-        @:PROHIBIT(f1_hi > mkr_hi(1) .or. f2_hi > mkr_hi(2) .or. (p > 0 .and. f3_hi > mkr_hi(3)), &
+        ! (a rank the static block does not lie over owns no tile under amr_weighted_decomp)
+        @:PROHIBIT((.not. amr_weighted_decomp .or. f_amr_grid_cap(1, &
+                   & .true.) > 0) .and. (f1_hi > mkr_hi(1) .or. f2_hi > mkr_hi(2) .or. (p > 0 .and. f3_hi > mkr_hi(3))), &
                    & "AMR fine IB: fine block extent exceeds the deepest-level ib_markers bounds; the copy-based fine-marker swap needs ib_markers sized to enclose the fine block")
 
         ! ghost-point capacity: the deepest fine block's buffered cell count, from the widened mkr bounds
@@ -5685,10 +5707,11 @@ contains
             if (e > 0) then
                 o = 0; o(sd) = (ibm - 1)*w
                 o1 = o(1); o2 = o(2); o3 = o(3); x1 = mext(1, ibm); x2 = mext(2, ibm); x3 = mext(3, ibm)
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k]', copyin='[e, o1, o2, o3, x1, x2, x3]')
-                do k = 0, x3
-                    do j = 0, x2
-                        do i = 0, x1
+                ! with its first ghost layer: a body cut by a seam between tiles continues there
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k]', copyin='[e, o1, o2, o3, x1, x2, x3, e2, e3]')
+                do k = -e3, x3 + e3
+                    do j = -e2, x2 + e2
+                        do i = -1, x1 + 1
                             ib_markers_fine%sf(o1 + i, o2 + j, o3 + k) = mk_park(i, j, k, e)
                         end do
                     end do

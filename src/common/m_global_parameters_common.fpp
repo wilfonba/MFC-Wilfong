@@ -89,6 +89,8 @@ module m_global_parameters_common
 
     !> Set only by the AMR fine-level advance; declared here so m_boundary_common can read it.
     logical :: amr_in_fine_advance = .false.
+    !> The AMR frame is a block resting on a wall boundary: bc_x/y/z hold that wall's code on those faces (s_amr_frame_bc).
+    logical :: amr_frame_wall = .false.
 
     !> @name Processor coordinates and parallel-IO addressing (identical declaration across all three targets)
     !> @{
@@ -97,6 +99,8 @@ module m_global_parameters_common
     integer                            :: num_procs_x = 1  !< Number of MPI ranks in x-direction
     integer                            :: num_procs_y = 1  !< Number of MPI ranks in y-direction
     integer                            :: num_procs_z = 1  !< Number of MPI ranks in z-direction
+    !> Rank grid cut planes: first global cell of rank coord c in direction d is proc_off(c, d)
+    integer, allocatable :: proc_off(:,:)
     !> @}
 
     !> @name MPI info for parallel IO with Lustre file systems (identical across all three targets)

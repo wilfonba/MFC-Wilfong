@@ -20,7 +20,7 @@ module m_amr_exchange
     use m_amr_wave
     use m_amr_distribution
     use m_amr_ghost
-    use m_amr_seam, only: s_amr_build_seam_pairs
+    use m_amr_seam, only: s_amr_build_seam_pairs, s_amr_exchange_coarse_cons_halo
 
     implicit none
 
@@ -446,6 +446,53 @@ contains
 
     end subroutine s_amr_cyl3_ghost_cons
 
+    !> Blocks on the domain boundary: the coarse conserved ghost layers their patches read there, which the solver fills for the
+    !! primitives only. A periodic face takes its images (the cons halo, where the direction is split across ranks) and a wall face
+    !! the mirror with the normal momentum negated. Every face spans the buffered transverse range, so a later direction sets the
+    !! corners of an earlier one. One kernel for all faces (see s_amr_apply_reflux on per-direction loop nests).
+    impure subroutine s_amr_bnd_ghost_cons(q, halo_ok)
+
+        type(scalar_field), dimension(amr_nst), intent(inout) :: q
+        logical, intent(in)                                   :: halo_ok  !< the cons halo of q is current
+        integer                                               :: d, s, i, a, b, g, ivn, base, dir, sb, sd, glb(3), ext(3)
+        integer                                               :: ta, tb, la, ua, lb, ub, x1(3), x2(3)
+        logical                                               :: wall
+        real(wp)                                              :: sg
+
+        if (amr_bnd_xchg .and. .not. halo_ok) call s_amr_exchange_coarse_cons_halo(q)
+        glb = [m_glb, n_glb, p_glb]; ext = [m, n, p]
+        do d = 1, num_dims
+            do s = 1, 2
+                if (.not. amr_bnd_on(d, s)) cycle
+                ! only the ranks on the face; a periodic direction split across ranks is the halo above
+                if (merge(amr_sidx(d) /= 0, amr_sidx(d) + amr_ext(d) /= glb(d), s == 1)) cycle
+                wall = amr_bc_glb(d, s) /= BC_PERIODIC
+                if (.not. wall .and. ext(d) /= glb(d)) cycle
+                ! ghost layer g = cell base + dir*g, from cell sb + sd*(g - 1): its mirror, or its periodic image
+                base = merge(0, ext(d), s == 1); dir = merge(-1, 1, s == 1)
+                sb = merge(base, ext(d) - base, wall); sd = merge(-dir, dir, wall)
+                ivn = eqn_idx%mom%beg + d - 1
+                ta = merge(2, 1, d == 1); tb = merge(2, 3, d == 3)
+                la = idwbuff(ta)%beg; ua = idwbuff(ta)%end; lb = idwbuff(tb)%beg; ub = idwbuff(tb)%end
+                $:GPU_PARALLEL_LOOP(collapse=4, private='[sg, x1, x2]', firstprivate='[d, ta, tb, ivn, base, dir, sb, sd, wall]')
+                do i = 1, amr_nst
+                    do b = lb, ub
+                        do a = la, ua
+                            do g = 1, buff_size
+                                x1(ta) = a; x1(tb) = b; x1(d) = base + dir*g
+                                x2(ta) = a; x2(tb) = b; x2(d) = sb + sd*(g - 1)
+                                sg = 1._wp; if (wall .and. i == ivn) sg = -1._wp
+                                q(i)%sf(x1(1), x1(2), x1(3)) = real(sg*real(q(i)%sf(x2(1), x2(2), x2(3)), wp), stp)
+                            end do
+                        end do
+                    end do
+                end do
+                $:END_GPU_PARALLEL_LOOP()
+            end do
+        end do
+
+    end subroutine s_amr_bnd_ghost_cons
+
     !> Axisymmetric: the parent patch rows below the axis (parent-fine row amr_cpat_off(2) + g2 < 0) as the mirror of the rows above
     !! (radial momentum negated), so a child near the axis prolongs as from s_amr_axis_mirror_cons on level 0.
     impure subroutine s_amr_axis_mirror_patch(w1, w3)
@@ -480,9 +527,12 @@ contains
         integer                                               :: k, r, idx, ix, owner, o1, o2, o3, lo, hi, kk
         integer                                               :: plo(3), phi(3), crlo(3), crhi(3), bl(3), bh(3), msl
         integer                                               :: tb(3, 6), te(3, 6)
+        logical                                               :: halo_ok
 
         amr_wcur = 1
+        halo_ok = amr_halo_ok; amr_halo_ok = .false.
         if (amr_num_blocks <= 0) return
+        if (amr_bnd) call s_amr_bnd_ghost_cons(q_cons_coarse, halo_ok)
         if (amr_cyl3) then
             call s_amr_cyl3_ghost_cons(q_cons_coarse)
         else if (amr_axis_rank) then

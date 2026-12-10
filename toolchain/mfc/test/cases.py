@@ -7201,6 +7201,71 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             bub_2d.update({f"patch_icpp({i})%vel(1)": 0.0, f"patch_icpp({i})%vel(2)": 0.0})
         spec = ConvergenceSpec(runner=run_amr_check, case_path="", expected_order=0.0, tol=1.0e-8, params=bub_2d)
         cases.append(define_convergence_case("Convergence -> amr_check -> 2D -> bubbles_euler", spec))
+        # a refined slab normal to x whose block rests on both y boundaries (64 x 128 cells, so two ranks split y). Two boxes sit on
+        # those boundaries, clear of the coarse/fine edges, so the block must match the uniform fine grid up to the boundary: a
+        # periodic y pairs the end tiles across it, a wall gives the tiles on it its own ghost cells
+        slab = {k: v for k, v in BASE_CFG.items() if not k.startswith("amr")}
+        slab.update({"m": 63, "n": 127, "dt": 2.0e-4, "t_step_stop": 2, "t_step_save": 2, "amr": "T", "amr_regrid_int": 0, "bc_x%beg": -3, "bc_x%end": -3})
+        slab.update({"x_domain%beg": 0.0, "x_domain%end": 1.0, "y_domain%beg": 0.0, "y_domain%end": 2.0})
+        slab.update({"amr_block_beg(1)": 16, "amr_block_end(1)": 47, "amr_block_beg(2)": 0, "amr_block_end(2)": 127})
+        for i, box in enumerate([(0.5, 1.0, 1.0, 2.0, 0.3, 0.5), (0.5, 0.0625, 0.125, 0.125, 0.3, -0.7), (0.4375, 1.953125, 0.125, 0.09375, -0.2, 0.9)], start=1):
+            slab.update({f"patch_icpp({i})%{k}": v for k, v in zip(("x_centroid", "y_centroid", "length_x", "length_y", "vel(1)", "vel(2)"), box)})
+            slab.update({f"patch_icpp({i})%geometry": 3, **({f"patch_icpp({i})%alter_patch(1)": "T"} if i > 1 else {})})
+        stretched = {"m": 127, "x_domain%beg": -0.5, "x_domain%end": 1.5, "amr_block_beg(1)": 48, "amr_block_end(1)": 79, "parallel_io": "T"}
+        stretched.update({"stretch_x": "T", "a_x": 250.0, "x_a": -0.4, "x_b": 1.4, "loops_x": 1, "patch_icpp(1)%length_x": 10.0})
+        for label, bc_y, slab_mods, ppn in (
+            ("periodic", -1, {}, 1),
+            ("periodic -> 2 MPI Ranks", -1, {}, 2),
+            ("periodic -> subcycle", -1, {"amr_subcycle": "T", "t_step_stop": 1, "t_step_save": 1}, 1),
+            ("slip wall", -15, {}, 1),
+            ("slip wall -> 2 MPI Ranks", -15, {}, 2),
+            ("slip wall -> viscous", -15, {"viscous": "T", "fluid_pp(1)%Re(1)": 100.0}, 1),
+            ("reflective -> quartic", -2, {"amr_prolong": 2}, 1),
+            # cost-weighted cut planes: the two ranks over the slab and their tiles must still reproduce the fine grid
+            ("slip wall -> weighted decomposition -> 4 MPI Ranks", -15, {"amr_weighted_decomp": "T", "parallel_io": "T"}, 4),
+            ("periodic -> weighted decomposition -> subcycle -> 3 MPI Ranks", -1, {"amr_weighted_decomp": "T", "parallel_io": "T", "amr_subcycle": "T", "t_step_stop": 1, "t_step_save": 1}, 3),
+            # a base grid stretched in x away from the block: the same cells under the block and its uniform window (the map is
+            # the identity there to round-off), so the block must still match the uniform fine grid
+            ("slip wall -> stretched grid", -15, stretched, 1),
+            ("periodic -> stretched grid -> weighted decomposition -> 4 MPI Ranks", -1, {**stretched, "amr_weighted_decomp": "T"}, 4),
+        ):
+            spec = ConvergenceSpec(runner=run_amr_check, case_path="", expected_order=0.0, tol=1.0e-8, params={**slab, "bc_y%beg": bc_y, "bc_y%end": bc_y, **slab_mods})
+            spec.extra_args = ["--steps", str({**slab, **slab_mods}["t_step_stop"])] + (["--", "-n", str(ppn)] if ppn > 1 else [])
+            cases.append(define_convergence_case(f"Convergence -> amr_check -> 2D -> block on the boundary -> {label}", spec, ppn=ppn))
+        # fixed circles in that kind of slab, tiled (amr_max_grid_size) so that seams cut them: one on a four-tile corner, one on a
+        # seam, two next to the y boundaries (one at a tile corner) and, with a periodic y, one across it. Each tile holds the
+        # rest of a cut body in its ghost cells, the corners included, so the block still matches the uniform fine grid
+        ib_slab = {k: v for k, v in BASE_CFG.items() if not k.startswith(("amr", "patch_icpp(3)"))}
+        ib_slab.update({"m": 127, "n": 127, "dt": 5.0e-4, "t_step_stop": 2, "t_step_save": 2, "num_patches": 2, "bc_x%beg": -3, "bc_x%end": -3})
+        ib_slab.update({"x_domain%beg": 0.0, "x_domain%end": 1.0, "y_domain%beg": 0.0, "y_domain%end": 1.0, "ib": "T", "fd_order": 2})
+        ib_slab.update({"amr": "T", "amr_regrid_int": 0, "amr_max_grid_size": 16, "amr_block_beg(1)": 32, "amr_block_end(1)": 95, "amr_block_beg(2)": 0, "amr_block_end(2)": 127})
+        for i, (xc, lx, u, pres, rho) in enumerate([(0.5, 1.0, 0.0, 1.0, 1.0), (0.28125, 0.5625, 0.8, 2.5, 1.9)], start=1):
+            ib_slab.update({f"patch_icpp({i})%geometry": 3, f"patch_icpp({i})%x_centroid": xc, f"patch_icpp({i})%y_centroid": 0.5, f"patch_icpp({i})%length_x": lx})
+            ib_slab.update({f"patch_icpp({i})%length_y": 1.0, f"patch_icpp({i})%vel(1)": u, f"patch_icpp({i})%vel(2)": 0.0, f"patch_icpp({i})%pres": pres, f"patch_icpp({i})%alpha_rho(1)": rho})
+        ib_slab["patch_icpp(2)%alter_patch(1)"] = "T"
+        circles = [(0.5, 0.5, 0.06), (0.5, 0.045, 0.04), (0.42, 0.955, 0.04), (0.5, 0.25, 0.05), (0.58, 0.99, 0.04)]
+        for label, bc_y, nib, slab_mods, ppn in (
+            ("slip wall -> 4 MPI Ranks", -15, 4, {}, 4),
+            ("slip wall -> ratio 4", -15, 4, {"amr_ref_ratio": 4, "dt": 2.5e-4}, 1),
+            ("slip wall -> viscous -> subcycle", -15, 4, {"viscous": "T", "fluid_pp(1)%Re(1)": 200.0, "amr_subcycle": "T", "t_step_stop": 1, "t_step_save": 1}, 2),
+            ("periodic -> 2 MPI Ranks", -1, 5, {}, 2),
+            # one tile per rank, cut along the weighted planes and owned by the rank beneath
+            ("slip wall -> weighted decomposition -> 4 MPI Ranks", -15, 4, {"amr_weighted_decomp": "T", "parallel_io": "T", "amr_max_grid_size": 0}, 4),
+            ("periodic -> weighted decomposition -> ratio 4 -> 6 MPI Ranks", -1, 5, {"amr_weighted_decomp": "T", "parallel_io": "T", "amr_max_grid_size": 0, "amr_ref_ratio": 4, "dt": 2.5e-4}, 6),
+        ):
+            mods = {**ib_slab, "bc_y%beg": bc_y, "bc_y%end": bc_y, "num_ibs": nib, **slab_mods}
+            for i, (xc, yc, rad) in enumerate(circles[:nib], start=1):
+                mods.update({f"patch_ib({i})%geometry": 2, f"patch_ib({i})%x_centroid": xc, f"patch_ib({i})%y_centroid": yc, f"patch_ib({i})%radius": rad, f"patch_ib({i})%slip": "F"})
+            spec = ConvergenceSpec(runner=run_amr_check, case_path="", expected_order=0.0, tol=1.0e-8, params=mods)
+            spec.extra_args = ["--steps", str(mods["t_step_stop"])] + (["--", "-n", str(ppn)] if ppn > 1 else [])
+            cases.append(define_convergence_case(f"Convergence -> amr_check -> 2D -> block on the boundary -> tiled immersed bodies -> {label}", spec, ppn=ppn))
+        # the same slab over 50 steps, periodic in x too: the coarse/fine faces run up to the y boundaries, where the reflux and
+        # the coarse patches read across them. Walls keep mass and energy; the periodic box keeps momentum too
+        for label, bc_y, cons_vars in (("periodic", -1, [("density", 1), ("x-momentum", 2), ("y-momentum", 3), ("energy", 4)]), ("slip wall", -15, _CONS_VARS_2D)):
+            slab_cons = {**slab, "bc_x%beg": -1, "bc_x%end": -1, "bc_y%beg": bc_y, "bc_y%end": bc_y, "t_step_stop": 50, "t_step_save": 10}
+            spec = ConvergenceSpec(runner=run_amr_conservation, case_path="", expected_order=0.0, tol=1.0e-13, params=slab_cons, num_ranks=2)
+            spec.cons_vars = cons_vars
+            cases.append(define_convergence_case(f"Convergence -> conservation -> 2D -> block on the boundary -> {label} np=2", spec, ppn=2))
 
         stack.push("AMR -> 1D -> static block", {**amr_1d_base, "amr_regrid_int": 0, "amr_max_grid_size": 64})
         # the bubbly patches meet inside the block, as in the amr_check above
@@ -8188,7 +8253,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, "subcycle", {"amr_subcycle": "T"}))
         cloud_dyn = {"amr_regrid_int": 2, "amr_tag_eps": 1.0e-4, "amr_buf": 2, "amr_max_blocks": 16}
         cases.append(define_case_d(stack, "dynamic regrid -> subcycle", {"amr_subcycle": "T", **cloud_dyn}))
-        # force-driven, the static block wider than amr_max_grid_size: an IB block is never tiled, so the cap grows to hold it
+        # force-driven, the static block wider than amr_max_grid_size: a block of moving bodies is never tiled, so the cap grows to hold it
         cases.append(define_case_d(stack, "force-driven -> block over amr_max_grid_size", {"particle_cloud(1)%moving_ibm": 2, "amr_max_grid_size": 16}))
         # force-driven, regridded on two ranks: the ghost-point lists park in per-slot segments as the bodies move
         cases.append(define_case_d(stack, "force-driven -> dynamic regrid -> 2 MPI Ranks", {"particle_cloud(1)%moving_ibm": 2, **cloud_dyn}, ppn=2))

@@ -31,13 +31,15 @@ module m_constants
     integer, parameter :: ib_state_nfields = 22
     !> Radius cutoff to avoid division by zero for 3D spherical harmonic patch (geometry 14)
     real(wp), parameter :: small_radius = 1.e-32_wp
-    integer, parameter  :: num_stcls_min = 5    !< Minimum # of stencils
-    integer, parameter  :: path_len = 400       !< Maximum path length
-    integer, parameter  :: name_len = 50        !< Maximum name length
-    integer, parameter  :: dflt_int = -100      !< Default integer value
-    integer, parameter  :: fourier_rings = 5    !< Fourier filter ring limit
-    integer, parameter  :: num_fluids_max = 10  !< Maximum number of fluids in the simulation
-    integer, parameter  :: num_dims_max = 3     !< Maximum number of spatial dimensions
+    integer, parameter  :: num_stcls_min = 5  !< Minimum # of stencils
+    !> Cells around a static amr block that a stretched grid keeps uniform with it (the block's coarse stencils stay inside)
+    integer, parameter :: amr_uniform_mar = 32
+    integer, parameter :: path_len = 400       !< Maximum path length
+    integer, parameter :: name_len = 50        !< Maximum name length
+    integer, parameter :: dflt_int = -100      !< Default integer value
+    integer, parameter :: fourier_rings = 5    !< Fourier filter ring limit
+    integer, parameter :: num_fluids_max = 10  !< Maximum number of fluids in the simulation
+    integer, parameter :: num_dims_max = 3     !< Maximum number of spatial dimensions
 
     ! amdflang cannot size locals/dummies of device routines with runtime bounds (num_fluids, num_dims, nb), and IGC on Intel
     ! GPUs miscompiles them, so the FIXED_BOUNDS branches without case optimization fall back to these fixed extents.

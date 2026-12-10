@@ -36,6 +36,11 @@ def block(params):
     return out
 
 
+def edges(params):
+    """Per active dimension, whether the block's (low, high) face is a coarse/fine edge; one on the domain boundary is not."""
+    return [(lo > 0, hi < params[DIMS[d]]) for d, (lo, hi) in zip(_active(params), block(params))]
+
+
 def ratio(params):
     return params.get("amr_ref_ratio") or 2
 
@@ -46,7 +51,9 @@ def variants(params, steps):
         raise MFCException("amr_check needs a fixed dt: both runs must take the same time steps.")
     if params.get("t_step_start", 0) != 0:
         raise MFCException("amr_check starts both runs from the initial condition: set t_step_start = 0.")
-    both = {**params, "t_step_stop": steps, "t_step_save": steps, "parallel_io": "F"}
+    # amr_weighted_decomp and a stretched grid need parallel_io: the comparison then reads the restart files
+    pio = "T" if any(params.get(k) == "T" for k in ("amr_weighted_decomp", "stretch_x", "stretch_y", "stretch_z")) else "F"
+    both = {**params, "t_step_stop": steps, "t_step_save": steps, "parallel_io": pio}
     amr = {**both, "amr": "T", "amr_regrid_int": 0}
     for d, (lo, hi) in zip(_active(params), block(params)):
         amr.update({f"amr_block_beg({d + 1})": lo, f"amr_block_end({d + 1})": hi})
@@ -69,8 +76,18 @@ def reach(params, steps):
     return math.ceil(steps * stages * (rr if params.get("amr_subcycle") == "T" else 1) * stencil / rr) + 1
 
 
-def load_fields(dirpath, step):
-    """{variable: {cell index tuple: value}} from the serial D/cons.* files of one save, all ranks."""
+def load_fields(dirpath, step, cells):
+    """{variable: {cell index tuple: value}} of one save, all ranks: from the serial D/cons.* files, or from the parallel_io
+    restart file (double precision, variables of `cells` cells each in Fortran order)."""
+    restart = os.path.join(dirpath, "restart_data", f"lustre_{step}.dat")
+    if os.path.isfile(restart):
+        import numpy as np  # pylint: disable=import-outside-toplevel
+
+        raw = np.fromfile(restart)
+        if raw.size % math.prod(cells):
+            raise MFCException(f"amr_check: {restart} does not hold whole double-precision fields of {cells} cells.")
+        data = raw.reshape(-1, math.prod(cells))
+        return {var + 1: {c: float(q.reshape(cells, order="F")[c]) for c in itertools.product(*map(range, cells))} for var, q in enumerate(data)}
     rows = {}
     for path in glob.glob(os.path.join(dirpath, "D", f"cons.*.{step:06d}.dat")):
         with open(path) as f:
@@ -109,13 +126,17 @@ def restrict(fine, blk, rr, r=None):
     return {var: {c: sum(w(c, o) * f[tuple(rr * i + k for i, k in zip(c, o))] for o in corners) / sum(w(c, o) for o in corners) for c in _cells(blk)} for var, f in fine.items()}
 
 
-def depth_errors(a, b, blk):
-    """Largest |a - b| / max|b| over the variables, per depth (cells from the nearest block edge)."""
+def depth_errors(a, b, blk, edg=None):
+    """Largest |a - b| / max|b| over the variables, per depth (cells from the nearest block edge, of those in `edg`).
+
+    A block with no edge at all (it covers the domain) is all core: every cell takes the block's largest extent."""
     worst = {}
+    edg = edg or [(True, True)] * len(blk)
+    far = max(hi - lo + 1 for lo, hi in blk)
     for var, ref in b.items():
         scale = max(map(abs, ref.values())) or 1.0
         for c in _cells(blk):
-            depth = min(min(i - lo, hi - i) for i, (lo, hi) in zip(c, blk))
+            depth = min((x for i, (lo, hi), on in zip(c, blk, edg) for x, e in zip((i - lo, hi - i), on) if e), default=far)
             worst[depth] = max(worst.get(depth, 0.0), abs(a[var][c] - ref[c]) / scale)
     return worst
 
@@ -158,18 +179,19 @@ def amr_check():
     """Run the case with a block and on the uniform fine grid, then compare the block's interior."""
     case = run_input.load(ARG("input"), do_print=False)
     steps, tol = ARG("steps"), ARG("tol")
-    blk, far, r = block(case.params), reach(case.params, steps), radii(case.params)
+    blk, far, r, edg = block(case.params), reach(case.params, steps), radii(case.params), edges(case.params)
     work = os.path.join(case.dirpath, "amr_check")
     saves = {}
     for name, params in zip(("amr", "fine"), variants(absolute_paths(case.params, case.dirpath), steps)):
         cons.print(f"Running the {name} case in {os.path.join(work, name)}...")
         _run(os.path.join(work, name), params)
-        saves[name] = [load_fields(os.path.join(work, name), t) for t in (0, params["t_step_stop"])]
+        cells = [params[DIMS[d]] + 1 for d in _active(params)]
+        saves[name] = [load_fields(os.path.join(work, name), t, cells) for t in (0, params["t_step_stop"])]
     fine = [restrict(f, blk, ratio(case.params), r) for f in saves["fine"]]
-    initial, final = (depth_errors(a, f, blk) for a, f in zip(saves["amr"], fine))
-    active = depth_errors(fine[1], fine[0], blk)
+    initial, final = (depth_errors(a, f, blk, edg) for a, f in zip(saves["amr"], fine))
+    active = depth_errors(fine[1], fine[0], blk, edg)
     passed, reason = verdict(initial, final, active, far, tol, ARG("ic_on_blocks"))
-    cons.print(f"Block {blk}, {steps} step(s); core = cells at least {far} from every block edge.")
+    cons.print(f"Block {blk}, {steps} step(s); core = cells at least {far} from every block edge (a face on the domain boundary is not one).")
     cons.print("  depth  |amr - fine|")
     for depth in sorted(d for d in final if d < far):
         cons.print(f"  {depth:5d}  {final[depth]:.1e}")

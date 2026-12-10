@@ -15,7 +15,7 @@ module m_amr_frame
     use m_amr_cyl
     use m_mpi_proxy, only: s_mpi_abort  ! @:ASSERT expands to it
     use m_hypoelastic, only: s_hypoelastic_update_fd_coeffs
-    use m_weno, only: s_weno_fine_weights, s_weno_update_coefficients_y
+    use m_weno, only: s_weno_fine_weights, s_weno_update_coefficients
     use m_igr, only: jac, jac_old
     use m_amr_state
     use m_amr_distribution
@@ -64,6 +64,7 @@ contains
         if (amr_swap_depth == 1) then
             sw_m = m; sw_n = n; sw_p = p
             sw_idwint = idwint; sw_idwbuff = idwbuff; sw_bc_y_beg = bc_y%beg
+            sw_bc = reshape([bc_x%beg, bc_y%beg, bc_z%beg, bc_x%end, bc_y%end, bc_z%end], [3, 2])
             if (null_weights) call s_weno_fine_weights(.true.)
         end if
         m = amr_slots(amr_cur)%m; n = amr_slots(amr_cur)%n; p = amr_slots(amr_cur)%p
@@ -107,6 +108,8 @@ contains
         ! hypoelastic FD coefficients depend on grid spacing: recompute them for the fine grid
         if (hypoelasticity) call s_hypoelastic_update_fd_coeffs()
         if (amr_cyl) call s_amr_cyl_frame()
+        call s_amr_stretched_coefficients()
+        if (amr_bnd_wall) call s_amr_frame_bc(f_amr_on_wall(amr_cur))
         ! IGR: save the coarse sigma and seed the fine solve with its parent values (best initial guess, and the frozen Dirichlet
         ! ghost data for the block-local Jacobi solve)
         if (igr) call s_amr_igr_swap_sigma()
@@ -122,15 +125,40 @@ contains
         if (amr_axis_bc /= 0 .and. amr_region_lo_all(2, amr_cur) == 0) bc_y%beg = amr_axis_bc
         $:GPU_UPDATE(device='[bc_y]')
         amr_cyl_rl = amr_ref_ratio**amr_block_level(amr_cur); amr_cyl_j0 = amr_cyl_rl*amr_region_lo_all(2, amr_cur)
-        call s_weno_update_coefficients_y()
+        call s_weno_update_coefficients(2)
 
     end subroutine s_amr_cyl_frame
+
+    !> The frame's bc codes. A block resting on a wall boundary reads the wall's code on those faces and an interior face (this
+    !! rank) on the others, so the solver's wall treatment acts on its frame alone (s_populate_variables_buffers); any other frame,
+    !! and the coarse grid, reads the coarse codes.
+    impure subroutine s_amr_frame_bc(wall)
+
+        logical, intent(in) :: wall
+        integer             :: c(3, 2), d, s
+
+        amr_frame_wall = wall
+        c = sw_bc
+        if (wall) then
+            do d = 1, num_dims
+                do s = 1, 2
+                    c(d, s) = f_amr_wall_code(amr_cur, d, s)
+                    if (c(d, s) == 0) c(d, s) = proc_rank
+                end do
+            end do
+        end if
+        bc_x%beg = c(1, 1); bc_x%end = c(1, 2)
+        bc_y%beg = c(2, 1); bc_y%end = c(2, 2)
+        bc_z%beg = c(3, 1); bc_z%end = c(3, 2)
+        $:GPU_UPDATE(device='[bc_x, bc_y, bc_z]')
+
+    end subroutine s_amr_frame_bc
 
     !> Extend one axis of the installed fine grid into the ghost shell with the same parent-cell bisection the interior uses:
     !! boundary jg belongs to parent cell cl = isect_lo + floor(jg/rr), and k = modulo(jg, rr) picks the rr-way split. The parent
     !! boundaries are gcb for a level-1 block; a level>=2 block's parent grid is rebuilt from replicated metadata (the parent's own
-    !! arrays exist only on its owner). Blocks stay buff_size inside the domain, so every ghost parent is an in-domain cell. A
-    !! level>=2 block may touch its parent's edge (seam nesting), so the parent grid is rebuilt padded past it.
+    !! arrays exist only on its owner). gcb reaches the ghost parents of a block on the domain boundary (s_amr_bnd_scan). A level>=2
+    !! block may touch its parent's edge (seam nesting), so the parent grid is rebuilt padded past it.
     impure subroutine s_amr_extend_ghost_coords(d, cb, cc, dd, ext, glb, gcb)
 
         integer, intent(in)     :: d, ext, glb
@@ -193,11 +221,24 @@ contains
         if (amr_cyl) then
             bc_y%beg = sw_bc_y_beg; amr_cyl_j0 = 0; amr_cyl_rl = 1
             $:GPU_UPDATE(device='[bc_y]')
-            if (sync) call s_weno_update_coefficients_y()
+            if (sync) call s_weno_update_coefficients(2)
         end if
+        if (sync) call s_amr_stretched_coefficients()
+        if (amr_bnd_wall) call s_amr_frame_bc(.false.)
         if (igr) call s_amr_igr_restore_sigma()
 
     end subroutine s_amr_restore_coarse
+
+    !> A stretched level 0: its reconstruction coefficients vary from cell to cell, so each frame computes its own.
+    impure subroutine s_amr_stretched_coefficients()
+
+        integer :: d
+
+        do d = 1, num_dims
+            if (amr_stretched(d)) call s_weno_update_coefficients(d)
+        end do
+
+    end subroutine s_amr_stretched_coefficients
 
     !> Save the coarse jac/jac_old and seed the (already swapped-in) fine block's sigma by piecewise-constant parent injection from
     !! the saved coarse sigma: interior = initial guess, ghost shell = frozen Dirichlet coupling data.

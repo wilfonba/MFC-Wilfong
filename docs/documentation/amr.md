@@ -97,8 +97,21 @@ straddle rank boundaries, in which case its coarse-side coupling moves point-to-
 overlaps. Because all exchanges are posted in a fixed
 order, runs are deterministic.
 
+`amr_weighted_decomp = T` balances a static block (`amr_regrid_int = 0`, one refined level) through the rank
+decomposition itself. Each base cell under the block counts its fine cells too (times `amr_ref_ratio` with
+`amr_subcycle`). The rank grid is the factorization of the rank count with the smallest largest rank cost (among those
+within 2% of it, the one with the least cut area), and the cut planes in each direction give its ranks equal cost, so
+ranks over the block are thin and the others wide. The block is cut along those planes into one tile per rank (smaller
+if `amr_max_grid_size` is set), and each rank owns the tile above it, so the coarse-side coupling stays on the rank and
+its neighbors. Rank 0 prints the chosen rank grid, the predicted largest-to-mean rank cost and the cut planes. This is
+the option for a refined slab that spans the domain, in particular one that holds immersed bodies, whose tiles otherwise
+all go to the few ranks under the bodies. It needs `parallel_io = T` (pre_process uses the same cut planes), fixed
+immersed bodies, and a Cartesian grid. A rank keeps at least 5 reconstruction stencils of cells per direction, which
+bounds how many ranks fit across a thin block. As with other tilings, the block's core matches a uniform fine grid to
+round-off.
+
 On GPUs, every block array is device-resident. A rank advances its blocks of equal level in batches stacked along the
-last dimension with one solver call per batch, which is why AMR needs a uniform grid (2D axisymmetric runs, whose axis cell is half-width, do not batch). Unless they are set
+last dimension with one solver call per batch, which is why the blocks need uniform cells (2D axisymmetric runs, whose axis cell is half-width, do not batch; a stretched grid is uniform under its static block, see the table below). Unless they are set
 explicitly, the toolchain enables `amr_device_pack` (fused exchange kernels) and, under dynamic regrid with one refined
 level, sets `amr_snap = min(2, amr_buf - 2)` (regrid hysteresis).
 
@@ -111,6 +124,21 @@ their store and how much of its column a block's interior fills (min, mean, max)
 cap because the column includes the ghost layers. Each level's row also splits its store into the ghost-layer part and
 gives its flux registers (one register slot per block). GPU builds add one line with the device and host totals, where
 every group is device-resident and keeps a host mirror.
+
+## Blocks on the domain boundary {#amr-boundary}
+
+A static block may reach the domain boundary, so a refined slab can span the domain. Its tiles on a slip wall or a
+reflective boundary take the wall's own ghost cells on that face: the solver applies the wall treatment to each tile's
+frame, as it does on a uniform grid. Such a tile advances alone (it does not join a batch). In a periodic direction the
+block must span the direction. The tiles on its two ends are then neighbors across the boundary and exchange ghost
+cells as any two adjacent tiles do, so the refined solution is periodic on the fine grid. No flux correction applies on
+these faces, since no coarse cell lies outside them.
+
+The coarse patch of such a tile extends past the boundary. There it reads the coarse conserved ghost cells, which are
+filled before each gather with the periodic images or, at a wall, the mirror state with the normal momentum negated.
+With `amr_prolong = 2` this needs `buff_size >= 4` in the reconstruction (WENO5 or wider).
+
+Deeper static levels are insets of the level below, so only level 1 reaches the boundary.
 
 ## Supported physics {#amr-physics}
 
@@ -138,9 +166,10 @@ Required: `model_eqns = 2` or `3`, `time_stepper = 1`, `2` or `3`, WENO or MUSCL
 | QBMM | Supported (see Euler-Euler bubbles); with `polytropic = F` each block carries the node values `pb`/`mv` after its conserved variables: prolonged limited-linear, restricted as the mean of the children, never refluxed; fine blocks fill them from their own moments at the start, as pre_process does |
 | Riemann-extrapolation boundaries (`bc = -4`) | Supported, `null_weights` included (blocks stay inside the domain, so fine frames read the unedited WENO weights) except with `cyl_coord` |
 | Characteristic boundaries (`bc = -5` to `-12`, GRCBC included) | Supported; the coarse grid applies them at the domain boundary (blocks stay `buff_size` cells inside it) |
+| Blocks on the domain boundary | Static blocks (`amr_regrid_int = 0`) may rest on a slip wall (`bc = -15`) or a reflective boundary (`bc = -2`), and may span a periodic direction (`amr_block_beg = 0`, `amr_block_end` = the last cell); see @ref amr-boundary. Any other block stays `buff_size` cells inside the domain. Fixed immersed bodies are supported (moving ones are not verified next to these boundaries). Not with chemistry, IGR, surface tension, bubbles, Lagrangian particles, hypo- or hyperelasticity, MHD, relativity, continuum damage, boundary patches or `cyl_coord` |
 | 2D axisymmetric (`cyl_coord = T`, `p = 0`) | Supported on any number of levels, `amr_prolong = 1` or `2`, `model_eqns = 2`, inviscid or viscous, lock-step or subcycled, static or regridded blocks; not with `alt_soundspeed`, chemistry, immersed boundaries, Lagrangian bubbles, hypoelasticity or acoustic sources. Blocks may rest on the axis (a regridded block within `buff_size` cells of it is extended to it, on every level). Each fine cell bisects its parent, so the axis cell's children span \f$[0, h/2]\f$ and \f$[h/2, h]\f$, and its level-\f$L\f$ descendants are the half-width axis cell of a grid \f$2^L\f$ times finer. Restriction, prolongation and the ghost fill are weighted by the cell volume \f$r\,\Delta r\f$. The quartic fill (`amr_prolong = 2`) interpolates \f$r\,q\f$ radially and divides by the child's centroid radius where its five rows have equal widths, and is limited linear about the volume centroid nearer the axis. The reflux uses the face radii for the continuity, axial-momentum, energy and species fluxes, so their \f$r\,\Delta r\f$-weighted totals are conserved to round-off. With surface tension, a block's axis rows run the axis-row capillary terms on their own radii, and the capillary flux is refluxed area-weighted; those axis-row terms are not conservative on a uniform grid either. The radial-momentum reflux leaves out the pressure part of its \f$p/r\f$ source, and that momentum is not conserved anyway. `amr_check`, single-level in every geometry, needs an annulus, because the half-width axis cell keeps a uniform fine grid from nesting the base grid |
 | 3D cylindrical (`cyl_coord = T`, `p > 0`) | Supported on one refined level (`amr_max_level = 1`), `amr_prolong = 1` or `2`, `model_eqns = 2`, inviscid, lock-step or subcycled, static or regridded blocks, with a periodic azimuth (`bc_z%%beg = bc_z%%end = -1`) and the axis condition `bc_y%%beg = -14`; not with surface tension, viscosity or heat conduction, nor the features 2D axisymmetric AMR rejects. Every block spans the whole azimuth (`amr_block_beg(3) = 0`, `amr_block_end(3) = p`; regridding tags a column at any \f$\theta\f$ and widens its boxes to the azimuth), so the periodic \f$\theta\f$ seam and the \f$\theta+\pi\f$ partner of the axis ghosts lie inside the block, a block's \f$\theta\f$ ghosts are its own periodic images, and blocks have no \f$\theta\f$ faces to reflux. A rank holds the whole azimuth already (`num_procs_z = 1`), and the solver scratch is sized for a block's `amr_ref_ratio`\f$(p+1)\f$ fine azimuthal cells. The coarse ghost layers a block's patch reads are filled as the periodic images in \f$\theta\f$ and, below the axis, as the rows above at \f$\theta+\pi\f$ with the radial and azimuthal momentum negated. Restriction, prolongation and the reflux are weighted by \f$r\,\Delta r\,\Delta\theta\f$, so the weighted mass, axial momentum and energy are conserved to round-off. A fine block filters its rings azimuthally as level 0 does, by global fine ring index: rings \f$j\f$ below `amr_ref_ratio`\f$\,\f$(`fourier_rings`\f$+1)\f$ (the radius level 0 filters) keep \f$\min(\lfloor 2\pi j\rfloor, P/2+1)\f$ modes of the block's \f$P\f$ azimuthal cells (3 on ring 0), by a direct real-space convolution. The time-step limit over a refined cell takes each fine ring's own (filtered) azimuthal width, not the coarse width over `amr_ref_ratio` |
-| Stretched grids | Not supported |
+| Stretched grids (`stretch_x`, `stretch_y`, `stretch_z`) | Static blocks (`amr_regrid_int = 0`), one refined level, `parallel_io = T`, Cartesian, not with `null_weights`. `pre_process` keeps the cells from `amr_block_beg` to `amr_block_end` and 32 cells around them exactly uniform, at their mean width, and leaves the rest of the stretched grid as it is; the simulation aborts if a block or its coarse stencil reaches stretched cells. A block on such a grid matches the uniform fine grid to round-off |
 
 ## Parameters {#amr-parameters}
 
@@ -149,7 +178,7 @@ Full descriptions: @ref case.
 | Parameter | Default | Description |
 | :--- | :---: | :--- |
 | `amr` | F | Enable AMR |
-| `amr_block_beg(i)`, `amr_block_end(i)` | 0 | Initial block, level-0 cell indices (inclusive) |
+| `amr_block_beg(i)`, `amr_block_end(i)` | 0 | Initial block, level-0 cell indices (inclusive); `buff_size` cells inside the domain, or on its boundary (@ref amr-boundary) |
 | `amr_regrid_int` | 0 | Steps between regrids; 0 keeps the initial block |
 | `amr_tag_eps` | 0.1 | Tagging threshold on the normalized density jump (> 0 with regrid) |
 | `amr_tag_abs` | F | Tag on the absolute jump; `amr_tag_eps` then has the units of the tagged variable |
@@ -165,6 +194,7 @@ Full descriptions: @ref case.
 | `amr_subcycle` | F | Subcycle refined levels in time (`amr_ref_ratio` substeps per parent step, any depth) |
 | `amr_prolong` | 1 | 1: limited linear, 2: quartic |
 | `amr_place_owner` | F | Owner-aware block placement |
+| `amr_weighted_decomp` | F | Cost-weighted rank cut planes for a static block, one tile per rank |
 | `amr_snap` | 0 | Regrid hysteresis, coarse cells (<= `amr_buf - 2`; one refined level only under regrid) |
 | `amr_device_pack` | F | Fused device pack/unpack of the coarse-patch exchange |
 
@@ -395,8 +425,10 @@ uniform run completes.
   Several blocks cover larger features. On several ranks, regrid tiles the level-1 boxes smaller (not below 16 coarse
   cells) until there is at least one per rank (or per block-pool slot, if `amr_max_blocks` is smaller). A small refined
   region thus still spreads over the ranks. Regrid skips a size that would overflow the block pool or leave a tile
-  narrower than the ghost layer. A static (`amr_regrid_int = 0`) immersed-body block is never tiled: it may be wider
-  than `amr_max_grid_size`, but must fit in half a rank's subdomain.
+  narrower than the ghost layer. A static (`amr_regrid_int = 0`) immersed-body block is kept whole and must fit in half a
+  rank's subdomain, unless `amr_max_grid_size` is set and every body is fixed: it is then tiled like any other block, and
+  a seam between tiles may cut a body (forces and torques count each wall face on the tile that holds its fluid cell).
+  With a moving body the block stays whole, since a moving body must remain inside one block.
 - **Restart.** When `amr_max_grid_size` is set, `parallel_io` restarts work on any rank count. Otherwise, restart on no
   more ranks than wrote the checkpoint. The serial format needs the rank count that wrote it. The file header records
   `amr_ref_ratio`, `amr_max_level` and the storage precision, which must match (the level count may only grow). A

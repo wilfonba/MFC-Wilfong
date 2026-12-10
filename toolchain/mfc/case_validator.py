@@ -335,6 +335,18 @@ PHYSICS_DOCS = {
             "amr_max_grid_size caps it explicitly. See docs/documentation/amr.md."
         ),
     },
+    "check_amr_boundary": {
+        "title": "AMR Blocks on the Domain Boundary",
+        "category": "Adaptive Mesh Refinement",
+        "explanation": (
+            "A static block (amr_regrid_int = 0) may rest on a slip wall (bc = -15) or a reflective boundary (bc = -2), where "
+            "its tiles take the wall's own ghost cells, and may span a periodic direction (amr_block_beg = 0, amr_block_end = "
+            "the last cell), where the tiles on its two ends exchange ghost cells across the boundary. Any other block stays "
+            "buff_size cells inside the domain. Not with boundary patches, chemistry, igr, surface_tension, "
+            "bubbles_euler, bubbles_lagrange, particles_lagrange, hypoelasticity, hyperelasticity, mhd, relativity or "
+            "cont_damage. See docs/documentation/amr.md."
+        ),
+    },
     "check_amr_axisymmetric": {
         "title": "AMR in 2D Axisymmetric Coordinates",
         "category": "Adaptive Mesh Refinement",
@@ -504,11 +516,27 @@ AMR_VETTED_FLAGS = (
     "bubbles_euler",
     "relax",
     "surface_tension",
+    "stretch_[xyz]",
     *AMR_INERT_FLAGS,
 )
 
 # Vetted switches no AMR test sets true yet. A lint keeps this list exact, so it can only shrink: add an AMR test, drop the entry.
 AMR_UNTESTED_FLAGS = ("cfl_dt",)
+
+# Switches not yet verified with a block resting on a domain boundary: each has its own ghost-cell or wall treatment there.
+AMR_BOUNDARY_UNVERIFIED = (
+    "igr",
+    "surface_tension",
+    "bubbles_euler",
+    "bubbles_lagrange",
+    "particles_lagrange",
+    "hypoelasticity",
+    "hyperelasticity",
+    "mhd",
+    "relativity",
+    "chemistry",
+    "cont_damage",
+)
 
 
 def amr_unvetted_flags(params: Dict[str, Any], logical_names: Set[str]) -> List[str]:
@@ -2485,6 +2513,18 @@ class CaseValidator:
         self.prohibit(amr_device_pack and not amr, "amr_device_pack requires amr = T")
         self.prohibit(not amr and amr_regrid_int is not None and amr_regrid_int > 0, "amr_regrid_int requires amr = T")
 
+        # PHYSICS_DOCS: amr_weighted_decomp balances the ranks over a static block's fine cells. pre_process writes per-rank
+        # boundary files on the same cut planes, and only parallel_io keeps the remaining files independent of them.
+        if self.get("amr_weighted_decomp", "F") == "T":
+            self.prohibit(not amr, "amr_weighted_decomp requires amr = T")
+            self.prohibit((amr_regrid_int or 0) != 0, "amr_weighted_decomp requires static blocks (amr_regrid_int = 0)")
+            self.prohibit(self.get("parallel_io", "F") != "T", "amr_weighted_decomp requires parallel_io = T")
+            self.prohibit(self.get("cyl_coord", "F") == "T", "amr_weighted_decomp does not support cylindrical coordinates")
+            self.prohibit(self.get("fft_wrt", "F") == "T", "amr_weighted_decomp does not support fft_wrt")
+            self.prohibit((self.get("amr_max_level") or 1) > 1, "amr_weighted_decomp supports one refined level (amr_max_level = 1)")
+            wd_moving = any(v not in (0, None) for k, v in self.params.items() if re.fullmatch(r"(patch_ib|particle_cloud)\(\d+\)%moving_ibm", k))
+            self.prohibit(self.get("ib", "F") == "T" and wd_moving, "amr_weighted_decomp cuts the block into one tile per rank, which needs every immersed body fixed")
+
         if not amr:
             return
 
@@ -2494,10 +2534,14 @@ class CaseValidator:
         # single-fluid Euler bubbles (QBMM included; non-polytropic QBMM's pb/mv ride in the block store), chemistry, IGR, the
         # 6-equation model, surface tension and prescribed-motion immersed bodies are supported.
         self.check_amr_axisymmetric()
-        self.prohibit(
-            any(self.get(k, "F") == "T" for k in ("stretch_x", "stretch_y", "stretch_z")),
-            "amr requires a uniform grid (no stretching)",
-        )
+        # a stretched grid: pre_process keeps the static block and 32 cells around it uniform, so the blocks' operators only
+        # see equal cells; regridded blocks could leave that window, and only the parallel_io grid file carries it
+        if any(self.get(k, "F") == "T" for k in ("stretch_x", "stretch_y", "stretch_z")):
+            self.prohibit((amr_regrid_int or 0) != 0, "amr on a stretched grid requires static blocks (amr_regrid_int = 0)")
+            self.prohibit(self.get("parallel_io", "F") != "T", "amr on a stretched grid requires parallel_io = T")
+            self.prohibit(self.get("cyl_coord", "F") == "T", "amr on a stretched grid does not support cylindrical coordinates")
+            self.prohibit((self.get("amr_max_level") or 1) > 1, "amr on a stretched grid supports one refined level (amr_max_level = 1)")
+            self.prohibit(self.get("null_weights", "F") == "T", "amr on a stretched grid does not support null_weights")
         # adap_dt integrates the bubble ODE on level 0 only; the other combinations are not checked on blocks
         if self.get("bubbles_euler", "F") == "T":
             self.prohibit(self.get("adap_dt", "F") == "T", "amr with bubbles_euler does not support adap_dt (it advances the bubbles on level 0 only)")
@@ -2585,12 +2629,23 @@ class CaseValidator:
                 (end or 0) <= (beg or 0),
                 "amr_block_end must exceed amr_block_beg on each active axis (both default to 0, so an amr run must set " "the initial block)",
             )
-            # 3D cylindrical: the block spans the whole azimuth, and the scratch is sized for it (m_global_parameters)
+            # 3D cylindrical: the block spans the whole azimuth, and the scratch is sized for it (m_global_parameters). Only a
+            # static immersed-body block is owned whole; any other is tiled to boxes the scratch holds.
             cyl3_theta = d == 3 and self.get("cyl_coord", "F") == "T"
+            # amr_max_grid_size tiles a static block of fixed bodies (a seam may cut a fixed body, not a moving one)
+            ib_moving = any(v not in (0, None) for k, v in self.params.items() if re.fullmatch(r"(patch_ib|particle_cloud)\(\d+\)%moving_ibm", k))
             self.prohibit(
-                not cyl3_theta and beg is not None and end is not None and glb[d] is not None and rr * (end - beg + 1) - 1 > glb[d],
-                "amr fine extent exceeds the base grid (module scratch is sized to the base)",
+                ib
+                and (amr_regrid_int or 0) == 0
+                and ((not amr_max_grid_size and self.get("amr_weighted_decomp", "F") != "T") or ib_moving)
+                and not cyl3_theta
+                and beg is not None
+                and end is not None
+                and glb[d] is not None
+                and rr * (end - beg + 1) - 1 > glb[d],
+                "amr fine extent of a static immersed-body block exceeds the base grid (module scratch is sized to the base); with fixed bodies, amr_max_grid_size tiles it",
             )
+        self.check_amr_boundary(num_dims, glb)
         if ib:
             # static/prescribed-motion IB AMR: bodies resolved on a static fine block.
             num_ibs = self.get("num_ibs") or 0
@@ -2650,6 +2705,31 @@ class CaseValidator:
             amr_regrid_int is not None and amr_regrid_int > 0 and amr_buf is not None and amr_buf < amr_regrid_int,
             "amr_buf < amr_regrid_int: at CFL near 1 a feature can outrun the tag buffer between regrids",
         )
+
+    def check_amr_boundary(self, num_dims, glb):
+        """Checks an AMR block that rests on a domain boundary (simulation)"""
+        if self.get("cyl_coord", "F") == "T":
+            return  # the axis and the azimuth: check_amr_axisymmetric
+        on = False
+        for d, x in zip(range(1, num_dims + 1), "xyz"):
+            beg, end = self.get(f"amr_block_beg({d})"), self.get(f"amr_block_end({d})")
+            for side, at in (("beg", beg == 0), ("end", end is not None and end == glb[d])):
+                if not at:
+                    continue
+                on = True
+                bc = self.get(f"bc_{x}%{side}")
+                self.prohibit(bc not in (-1, -2, -15), f"an amr block may rest on a domain boundary only where it is periodic (-1), reflective (-2) or a slip wall (-15): bc_{x}%{side} = {bc}")
+                self.prohibit(
+                    bc == -1 and not (beg == 0 and end == glb[d]), f"an amr block on a periodic boundary must span that direction (amr_block_beg({d}) = 0, amr_block_end({d}) = the last cell)"
+                )
+        if not on:
+            return
+        self.prohibit((self.get("amr_regrid_int", 0) or 0) != 0, "an amr block on a domain boundary must be static (amr_regrid_int = 0)")
+        self.prohibit((self.get("num_bc_patches", 0) or 0) > 0, "an amr block on a domain boundary does not support boundary patches (num_bc_patches > 0)")
+        moving = any(v not in (0, None) for k, v in self.params.items() if re.fullmatch(r"(patch_ib|particle_cloud)\(\d+\)%moving_ibm", k))
+        self.prohibit(self.get("ib", "F") == "T" and moving, "an amr block on a domain boundary has not been verified with moving immersed bodies")
+        unverified = [k for k in AMR_BOUNDARY_UNVERIFIED if self.get(k, "F") == "T"]
+        self.prohibit(bool(unverified), f"an amr block on a domain boundary has not been verified with {', '.join(unverified)} = T")
 
     def check_adaptive_time_stepping(self):
         """Checks adaptive time stepping parameters (simulation)"""

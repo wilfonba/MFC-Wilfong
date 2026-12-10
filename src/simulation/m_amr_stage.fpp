@@ -90,6 +90,7 @@ contains
         if (amr_xchg_coarse_ghosts .and. .not. amr_cons_ghosts_valid) call s_amr_exchange_coarse_cons_halo(q_cons)
         call s_phase_toc(PH_HALO)
         amr_cons_ghosts_valid = .false.
+        amr_halo_ok = amr_xchg_coarse_ghosts  ! exchanged at the stage top or just above
         call s_amr_fill_levels(q_cons, 1, amr_num_levels)
         call s_amr_keep_temperature(q_T_sf, .true.)
         if (f_amr_lag_src()) call s_lag_fp_zero(part_q_idx%Sm%beg, part_q_idx%SE)

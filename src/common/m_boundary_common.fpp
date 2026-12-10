@@ -104,12 +104,26 @@ contains
         type(scalar_field), optional, intent(inout) :: q_T_sf
         type(int_bounds_info) :: bc_per            !< an AMR fine frame's whole-azimuth theta faces
 
-        ! AMR fine block: ghosts pre-filled from the coarse level, except below the axis of an axisymmetric block resting on it,
-        ! which mirror the block's own rows (its frame reads bc_y%beg as the axis code), and, in 3D cylindrical coordinates, the
+        ! AMR fine block: ghosts pre-filled from the coarse level, except on the wall faces of a block resting on a wall boundary
+        ! (its frame reads the wall's code there and an interior face elsewhere), below the axis of an axisymmetric block resting on
+        ! it, which mirror the block's own rows (its frame reads bc_y%beg as the axis code), and, in 3D cylindrical coordinates, the
         ! theta ghosts: every block spans the whole azimuth, so they are its own periodic images (after the axis rows, so the
         ! corners below the axis wrap too)
 
         if (amr_in_fine_advance) then
+            if (amr_frame_wall) then
+                #:for D, X, E in [(1, 'x', 'm'), (2, 'y', 'n'), (3, 'z', 'p')]
+                    #:if D == 1 or not MFC_CASE_OPTIMIZATION or num_dims >= D
+                        if (${E}$ > 0 .or. ${D}$ == 1) then
+                            if (bc_${X}$%beg < 0) call s_populate_bc_direction(${D}$, -1, bc_${X}$, bc_type(${D}$, 1), q_prim_vf, &
+                                & pb_in, mv_in, q_T_sf, bc_${X}$%beg)
+                            if (bc_${X}$%end < 0) call s_populate_bc_direction(${D}$, 1, bc_${X}$, bc_type(${D}$, 2), q_prim_vf, &
+                                & pb_in, mv_in, q_T_sf, bc_${X}$%end)
+                        end if
+                    #:endif
+                #:endfor
+                return
+            end if
             #:if not MFC_CASE_OPTIMIZATION or num_dims > 1
                 if (cyl_coord .and. n > 0 .and. (bc_y%beg == BC_REFLECTIVE .or. bc_y%beg == BC_AXIS)) then
                     call s_populate_bc_direction(2, -1, bc_y, bc_type(2, 1), q_prim_vf, pb_in, mv_in, q_T_sf, bc_y%beg)

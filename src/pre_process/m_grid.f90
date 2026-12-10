@@ -202,6 +202,7 @@ contains
             end do
 
             x_cb_glb = x_cb_glb*length
+            if (amr) call s_amr_uniform_window(x_cb_glb, 1)
         end if
 
         ! Grid generation in the y-direction
@@ -236,6 +237,7 @@ contains
                 end do
 
                 y_cb_glb = y_cb_glb*length
+                if (amr) call s_amr_uniform_window(y_cb_glb, 2)
             end if
 
             ! Grid generation in the z-direction
@@ -260,6 +262,7 @@ contains
                     end do
 
                     z_cb_glb = z_cb_glb*length
+                    if (amr) call s_amr_uniform_window(z_cb_glb, 3)
                 end if
             end if
         end if
@@ -294,6 +297,23 @@ contains
 #endif
 
     end subroutine s_generate_parallel_grid
+
+    !> amr on a stretched grid: give the cells under the static block, and amr_uniform_mar cells around it, their mean width. The
+    !! block's transfer operators assume equal widths; the cell boundaries outside the window do not move.
+    pure subroutine s_amr_uniform_window(cb, d)
+
+        real(wp), intent(inout) :: cb(-1:)
+        integer, intent(in)     :: d
+        integer                 :: c0, c1, b
+        real(wp)                :: x0, w
+
+        c0 = max(amr_block_beg(d) - amr_uniform_mar, 0); c1 = min(amr_block_end(d) + amr_uniform_mar, ubound(cb, 1))
+        x0 = cb(c0 - 1); w = (cb(c1) - x0)/real(c1 - c0 + 1, wp)
+        do b = c0, c1 - 1
+            cb(b) = x0 + real(b - c0 + 1, wp)*w
+        end do
+
+    end subroutine s_amr_uniform_window
 
     !> Computation of parameters, allocation procedures, and/or any other tasks needed to properly setup the module
     impure subroutine s_initialize_grid_module

@@ -184,6 +184,14 @@ module m_amr_state
     integer               :: sw_m, sw_n, sw_p
     type(int_bounds_info) :: sw_idwint(3), sw_idwbuff(3)
     integer               :: sw_bc_y_beg  !< axisymmetric frames re-read bc_y%beg per block (s_amr_cyl_frame)
+    integer               :: sw_bc(3, 2)  !< the coarse bc codes a wall block's frame replaces (s_amr_frame_bc)
+
+    !> Static blocks on the domain boundary. amr_bc_glb(d, s): the physical BC code of face s (1 beg, 2 end) in dim d, replicated;
+    !! amr_bnd_on: the faces some block rests on (s_amr_bnd_scan). amr_bnd_xchg: one of them is periodic and split across ranks, so
+    !! the patch gather reads the cons halo there; amr_halo_ok: that halo is current (one-shot, s_amr_stage_fine).
+    integer :: amr_bc_glb(3, 2) = 0
+    logical :: amr_bnd_on(3, 2) = .false., amr_bnd = .false., amr_bnd_wall = .false., amr_bnd_xchg = .false.
+    logical :: amr_halo_ok = .false.
 
     !> IGR sigma-state bounce: the fine solve reuses jac/jac_old at fine indices, so the coarse contents (jac_old is the Jacobi warm
     !! start) are saved here across the fine advance.
@@ -196,6 +204,7 @@ module m_amr_state
     !> Global coarse cell-boundary arrays (-1:X_glb), assembled once at init; the fine-distribution owner rebuilds whole-block fine
     !! coordinates from them.
     real(wp), allocatable :: amr_gxcb(:), amr_gycb(:), amr_gzcb(:)
+    logical               :: amr_stretched(3) = .false.  !< the level-0 grid is stretched in this direction (outside the blocks)
     real(wp), allocatable :: sw_x_cb(:), sw_x_cc(:), sw_dx(:)
     real(wp), allocatable :: sw_y_cb(:), sw_y_cc(:), sw_dy(:)
     real(wp), allocatable :: sw_z_cb(:), sw_z_cc(:), sw_dz(:)
@@ -365,6 +374,7 @@ contains
 
         integer, intent(in) :: pad
         integer             :: j
+        real(wp)            :: h
         real(wp), parameter :: sentinel = -huge(1._wp)
 
         #:for D, X, E in [(1, 'x', 'm'), (2, 'y', 'n'), (3, 'z', 'p')]
@@ -375,10 +385,110 @@ contains
                     amr_g${X}$cb(start_idx(${D}$) + j) = ${X}$_cb(j)
                 end do
                 call s_mpi_allreduce_array_max(amr_g${X}$cb, ${E}$_glb + 2 + 2*pad)
+                if (.not. cyl_coord) then  ! (the axis cell is half-width)
+                    h = (amr_g${X}$cb(${E}$_glb) - amr_g${X}$cb(-1))/real(${E}$_glb + 1, wp)
+                    if (any(abs(amr_g${X}$cb(0:${E}$_glb) - amr_g${X}$cb(-1:${E}$_glb - 1) - h) > 1.e-8_wp*h)) &
+                        & amr_stretched(${D}$) = .true.
+                end if
             end if
         #:endfor
 
     end subroutine s_amr_build_global_cb
+
+    !> A stretched grid must be uniform under every block and over the coarse cells its stencils and reflux read: abort if not.
+    impure subroutine s_amr_check_uniform()
+
+        integer  :: k, c0, c1
+        real(wp) :: h
+
+        if (.not. any(amr_stretched)) return
+        do k = 1, amr_num_blocks
+            #:for D, X, E in [(1, 'x', 'm'), (2, 'y', 'n'), (3, 'z', 'p')]
+                if (amr_dim(${D}$)) then
+                    c0 = max(amr_region_lo_all(${D}$, k) - amr_cpat_mar - 1, 0)
+                    c1 = min(amr_region_hi_all(${D}$, k) + amr_cpat_mar + 1, ${E}$_glb)
+                    h = (amr_g${X}$cb(c1) - amr_g${X}$cb(c0 - 1))/real(c1 - c0 + 1, wp)
+                    if (any(abs(amr_g${X}$cb(c0:c1) - amr_g${X}$cb(c0 - 1:c1 - 1) - h) > 1.e-8_wp*h)) &
+                        & call s_mpi_abort('amr: the grid is stretched under a block or within its coarse stencil. pre_process ' &
+                        & // 'keeps amr_block_beg:amr_block_end and 32 cells around it uniform when amr = T; rerun it')
+                end if
+            #:endfor
+        end do
+
+    end subroutine s_amr_check_uniform
+
+    !> The code of the slip-wall or reflective domain boundary that face s (1 beg, 2 end) of block k in dim d rests on, else 0.
+    pure integer function f_amr_wall_code(k, d, s) result(c)
+
+        integer, intent(in) :: k, d, s
+        integer             :: glb(3)
+
+        c = 0
+        if (.not. amr_bnd_on(d, s)) return
+        glb = [m_glb, n_glb, p_glb]
+        if (s == 1 .and. amr_region_lo_all(d, k) /= 0) return
+        if (s == 2 .and. amr_region_hi_all(d, k) /= glb(d)) return
+        if (amr_bc_glb(d, s) == BC_SLIP_WALL .or. amr_bc_glb(d, s) == BC_REFLECTIVE) c = amr_bc_glb(d, s)
+
+    end function f_amr_wall_code
+
+    !> Does block k rest on a wall boundary? Its frame then carries the wall's codes, so it advances alone.
+    pure logical function f_amr_on_wall(k) result(w)
+
+        integer, intent(in) :: k
+        integer             :: d, s
+
+        w = .false.
+        if (.not. amr_bnd_wall) return
+        do d = 1, num_dims
+            do s = 1, 2
+                if (f_amr_wall_code(k, d, s) /= 0) w = .true.
+            end do
+        end do
+
+    end function f_amr_on_wall
+
+    !> The domain faces the blocks rest on, from replicated metadata, after every change of the block set. Aborts on a face whose BC
+    !! the fills do not handle; widens the global cell boundaries to the ghost shell such a block's frame extends into.
+    impure subroutine s_amr_bnd_scan()
+
+        integer :: k, d, s, glb(3), np(3)
+
+        amr_bnd_on = .false.
+        glb = [m_glb, n_glb, p_glb]
+        np = 1; np(1) = num_procs_x
+        if (num_dims > 1) np(2) = num_procs_y
+        if (num_dims > 2) np(3) = num_procs_z
+        if (.not. cyl_coord) then
+            do k = 1, amr_num_blocks
+                do d = 1, num_dims
+                    if (amr_region_lo_all(d, k) == 0) amr_bnd_on(d, 1) = .true.
+                    if (amr_region_hi_all(d, k) == glb(d)) amr_bnd_on(d, 2) = .true.
+                end do
+            end do
+        end if
+        amr_bnd = any(amr_bnd_on)
+        amr_bnd_wall = .false.; amr_bnd_xchg = .false.
+        if (.not. amr_bnd) return
+        do d = 1, num_dims
+            do s = 1, 2
+                if (.not. amr_bnd_on(d, s)) cycle
+                select case (amr_bc_glb(d, s))
+                case (BC_SLIP_WALL, BC_REFLECTIVE)
+                    amr_bnd_wall = .true.
+                case (BC_PERIODIC)
+                    if (np(d) > 1) amr_bnd_xchg = .true.
+                case default
+                    call s_mpi_abort('amr: a block rests on a domain boundary that is neither periodic, slip wall (-15) nor ' &
+                                     & // 'reflective (-2)')
+                end select
+            end do
+        end do
+        if (f_amr_cpat_mar() > buff_size) call s_mpi_abort('amr: a block on a domain boundary reads more coarse ghost ' &
+            & // 'layers than buff_size holds; use amr_prolong = 1 or a wider reconstruction stencil')
+        if (lbound(amr_gxcb, 1) > -1 - buff_size) call s_amr_build_global_cb(buff_size)
+
+    end subroutine s_amr_bnd_scan
 
     !> Do two coarse-index boxes [alo:ahi] and [blo:bhi] overlap? Collapsed dims never disqualify.
     pure logical function f_amr_boxes_overlap(alo, ahi, blo, bhi) result(ov)
@@ -463,8 +573,9 @@ contains
 
     end subroutine s_amr_fine_slice
 
-    !> Convert a physical-space bbox to a global coarse-index bbox padded by pad_cells (uniform spacing). The spacing is the global
-    !! one, so every rank gets the same box (a rank's own dx can differ in the last bit and flip the floor).
+    !> Convert a physical-space bbox to a global coarse-index bbox padded by pad_cells. On a uniform grid the spacing is the global
+    !! one, so every rank gets the same box (a rank's own dx can differ in the last bit and flip the floor); on a stretched one, the
+    !! cells are found in the global cell boundaries.
     pure subroutine s_amr_phys_to_cells(pmin, pmax, pad_cells, blo, bhi)
 
         real(wp), dimension(3), intent(in) :: pmin, pmax
@@ -477,12 +588,40 @@ contains
         ncell = [m_glb, n_glb, p_glb] + 1
         do d = 1, 3
             if (.not. amr_dim(d)) cycle
+            if (amr_stretched(d)) then
+                #:for D, X in [(1, 'x'), (2, 'y'), (3, 'z')]
+                    if (d == ${D}$) then
+                        blo(d) = f_amr_cell_of(amr_g${X}$cb, lbound(amr_g${X}$cb, 1), pmin(d)) - pad_cells
+                        bhi(d) = f_amr_cell_of(amr_g${X}$cb, lbound(amr_g${X}$cb, 1), pmax(d)) + pad_cells
+                    end if
+                #:endfor
+                cycle
+            end if
             h = (glb_bounds(d)%end - glb_bounds(d)%beg)/real(ncell(d), wp)
             blo(d) = int((pmin(d) - glb_bounds(d)%beg)/h) - pad_cells
             bhi(d) = int((pmax(d) - glb_bounds(d)%beg)/h) + pad_cells
         end do
 
     end subroutine s_amr_phys_to_cells
+
+    !> The cell holding x among the cell boundaries cb (first index lb; cell c spans cb(c - 1) to cb(c)), the end cells past them.
+    pure integer function f_amr_cell_of(cb, lb, x) result(c)
+
+        real(wp), intent(in) :: cb(lb:), x
+        integer, intent(in)  :: lb
+        integer              :: hi, mid
+
+        c = lb + 1; hi = ubound(cb, 1)
+        do while (c < hi)
+            mid = (c + hi + 1)/2
+            if (cb(mid - 1) <= x) then
+                c = mid
+            else
+                hi = mid - 1
+            end if
+        end do
+
+    end function f_amr_cell_of
 
     !> Rank-local bounding box of the Lagrangian bubbles or particles; pmin > pmax when the rank holds none.
     impure subroutine s_amr_lag_bbox_local(pmin, pmax)

@@ -29,23 +29,21 @@ module m_amr_distribution
 
     private
     public :: s_amr_note_level_fill, f_amr_overlap_count, f_amr_rank_overlaps, s_amr_adopt_block_owners, &
-        & s_amr_assign_block_owners, s_amr_body_bbox, s_amr_box_isect, s_amr_compute_isect, s_amr_expand_box_over_bodies, &
-        & s_amr_rank_coarse_range, s_amr_rank_decomp, s_amr_rank_interior, s_amr_ranks_overlapping, s_amr_refresh_lists, &
-        & s_amr_refresh_my_blocks, s_amr_sfc_cut, s_amr_sort_by_key, s_amr_tile_box, f_amr_rank_tile, s_amr_validate_decomp, &
-        & s_amr_validate_owner
+        & s_amr_assign_block_owners, s_amr_body_bbox, s_amr_box_isect, s_amr_compute_isect, s_amr_coord_range, &
+        & s_amr_expand_box_over_bodies, s_amr_rank_coarse_range, s_amr_rank_decomp, s_amr_rank_interior, s_amr_ranks_overlapping, &
+        & s_amr_refresh_lists, s_amr_refresh_my_blocks, s_amr_sfc_cut, s_amr_sort_by_key, s_amr_tile_box, f_amr_rank_tile, &
+        & s_amr_validate_decomp, s_amr_validate_owner
 
 contains
 
-    !> Rank r's coarse-grid decomposition (start_idx + local extent m/n/p), computed O(1) from its cartesian coords. The domain cart
-    !! is MPI_CART_CREATE(reorder=.false.), so ranks keep MPI_COMM_WORLD order and coords are row-major in r. The per-dim split is
-    !! the integer split-with-remainder of s_mpi_decompose_computational_domain.
+    !> Rank r's coarse-grid decomposition (start_idx + local extent m/n/p) from its cartesian coords and the cut planes proc_off.
+    !! The domain cart is MPI_CART_CREATE(reorder=.false.), so ranks keep MPI_COMM_WORLD order and coords are row-major in r.
     pure subroutine s_amr_rank_decomp(r, sidx, ext)
 
         integer, intent(in)  :: r
         integer, intent(out) :: sidx(3), ext(3)
-        integer              :: coords(3), gd(3), pd(3), base, rem, d
+        integer              :: coords(3), pd(3), d
 
-        gd(1) = m_glb; gd(2) = n_glb; gd(3) = p_glb
         pd(1) = num_procs_x; pd(2) = num_procs_y; pd(3) = num_procs_z
         ! row-major: r = cx*(py*pz) + cy*pz + cz  (py=pz=1 when that dim is not decomposed)
         coords(1) = r/(pd(2)*pd(3))
@@ -53,10 +51,8 @@ contains
         coords(3) = mod(r, pd(3))
         sidx = 0; ext = 0
         do d = 1, num_dims
-            base = (gd(d) + 1)/pd(d)
-            rem = mod(gd(d) + 1, pd(d))
-            ext(d) = base - 1 + merge(1, 0, coords(d) < rem)
-            sidx(d) = coords(d)*base + min(coords(d), rem)
+            sidx(d) = proc_off(coords(d), d)
+            ext(d) = proc_off(coords(d) + 1, d) - sidx(d) - 1
         end do
 
     end subroutine s_amr_rank_decomp
@@ -74,17 +70,22 @@ contains
 
     end subroutine s_amr_validate_decomp
 
-    !> Closed-form inverse of the per-dim split in s_amr_rank_decomp: the cart coord owning global coarse cell g, with
-    !! base=(gd+1)/pd, rem=mod(gd+1,pd). Exact for g in [0,gd]; callers clamp for out-of-range g (ghost reach).
-    pure integer function f_amr_cell_coord(g, base, rem) result(c)
+    !> The cart coord along d whose subdomain holds global coarse cell g (bisection of the cut planes); g outside the domain (ghost
+    !! reach) gives the edge coord.
+    pure integer function f_amr_cell_coord(g, d) result(c)
 
-        integer, intent(in) :: g, base, rem
+        integer, intent(in) :: g, d
+        integer             :: hi, mid
 
-        if (g < rem*(base + 1)) then
-            c = g/(base + 1)
-        else
-            c = rem + (g - rem*(base + 1))/base
-        end if
+        c = 0; hi = merge(num_procs_x, merge(num_procs_y, num_procs_z, d == 2), d == 1) - 1
+        do while (c < hi)
+            mid = (c + hi + 1)/2
+            if (proc_off(mid, d) <= g) then
+                c = mid
+            else
+                hi = mid - 1
+            end if
+        end do
 
     end function f_amr_cell_coord
 
@@ -95,16 +96,12 @@ contains
 
         integer, intent(in)  :: blo(3), bhi(3)
         integer, intent(out) :: clo(3), chi(3)
-        integer              :: gd(3), pd(3), base, rem, d
+        integer              :: d
 
-        gd(1) = m_glb; gd(2) = n_glb; gd(3) = p_glb
-        pd(1) = num_procs_x; pd(2) = num_procs_y; pd(3) = num_procs_z
         clo = 0; chi = 0
         do d = 1, num_dims
-            base = (gd(d) + 1)/pd(d)
-            rem = mod(gd(d) + 1, pd(d))
-            clo(d) = min(max(f_amr_cell_coord(blo(d), base, rem), 0), pd(d) - 1)
-            chi(d) = min(max(f_amr_cell_coord(bhi(d), base, rem), 0), pd(d) - 1)
+            clo(d) = f_amr_cell_coord(blo(d), d)
+            chi(d) = f_amr_cell_coord(bhi(d), d)
         end do
 
     end subroutine s_amr_coord_range
@@ -575,6 +572,11 @@ contains
             if (na < 1) cycle
             call s_amr_sfc_cut(akey, awt, na, amr_fine_cut(:,lev), aown)
             if (amr_place_owner) call s_amr_place_owner(akey, awt, aidx, na, aown)
+            if (amr_weighted_decomp) then  ! each tile was cut to lie over one rank, whose cut planes were set for this load
+                do a = 1, na
+                    call s_amr_ranks_overlapping(amr_region_lo_all(:,aidx(a)), amr_region_lo_all(:,aidx(a)), aown(a:a), k)
+                end do
+            end if
             do a = 1, na
                 amr_block_owner(aidx(a)) = aown(a); amr_myblk_dirty = .true.
             end do
@@ -628,7 +630,8 @@ contains
             do gid = 1, nbody
                 if (home(gid) < 0) cycle
                 if (.not. f_amr_boxes_overlap(amr_region_lo_all(:,k), amr_region_hi_all(:,k), bb(1:3,gid), bb(4:6,gid))) cycle
-                amr_block_owner(k) = home(gid); exit
+                if (.not. amr_weighted_decomp) amr_block_owner(k) = home(gid)  ! weighted: the rank beneath neighbours the body's
+                exit
             end do
         end do
         do k = 1, amr_num_blocks
@@ -771,7 +774,7 @@ contains
         integer :: k
 
         do k = 1, amr_num_blocks
-            if (amr_place_owner .or. ib) cycle  ! placed and body-pinned owners are not SFC-contiguous
+            if (amr_place_owner .or. amr_weighted_decomp .or. ib) cycle  ! placed and body-pinned owners are not SFC-contiguous
             if (f_amr_owner(k) /= amr_block_owner(k)) &
                 & call s_mpi_abort('SFC cut-point owner disagrees with amr_block_owner - cut capture or search is wrong')
         end do

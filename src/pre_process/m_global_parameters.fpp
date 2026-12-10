@@ -215,6 +215,15 @@ contains
         call s_assign_ic_patch_defaults
 
         num_bc_patches = 0
+        ! Static-block inputs: of the cost-weighted rank decomposition, which every target reproduces, and of the uniform
+        ! window a stretched grid keeps under the block
+        amr = .false.
+        amr_weighted_decomp = .false.
+        amr_block_beg(:) = 0
+        amr_block_end(:) = 0
+        amr_subcycle = .false.
+        amr_ref_ratio = 2
+
         bc_io = .false.
 
         do i = 1, num_bc_patches_max

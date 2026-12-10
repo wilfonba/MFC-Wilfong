@@ -200,6 +200,13 @@ contains
         ! AMR: post_process overlays the refined fine blocks when this is on (default off)
         amr = .false.
 
+        ! Static-block inputs of the cost-weighted rank decomposition, which every target reproduces
+        amr_weighted_decomp = .false.
+        amr_block_beg(:) = 0
+        amr_block_end(:) = 0
+        amr_subcycle = .false.
+        amr_ref_ratio = 2
+
         bc_io = .false.
         num_bc_patches = dflt_int
 

@@ -18,7 +18,7 @@ module m_mpi_common
     use ieee_arithmetic
     use m_nvtx
     use m_constants, only: recon_type_weno
-    use m_box, only: t_box, f_equal_splits, f_box_from_splits
+    use m_box, only: f_equal_splits, f_weighted_splits
 
     implicit none
 
@@ -1570,6 +1570,7 @@ contains
             do i = 1, num_dims
                 start_idx(i) = 0
             end do
+            call s_set_proc_off(1)
             return
         end if
 
@@ -1685,6 +1686,8 @@ contains
                                      & // 'weno/muscl/igr_order. Exiting.')
                 end if
 
+                if (amr_weighted_decomp) call s_weighted_topology(num_stcls_min*recon_order)
+
                 ! Creating new communicator using the Cartesian topology
                 call MPI_CART_CREATE(MPI_COMM_WORLD, 3, (/num_procs_x, num_procs_y, num_procs_z/), (/.true., .true., .true./), &
                                      & .false., MPI_COMM_CART, ierr)
@@ -1759,6 +1762,8 @@ contains
                                      & // 'weno/muscl/igr_order. Exiting.')
                 end if
 
+                if (amr_weighted_decomp) call s_weighted_topology(num_stcls_min*recon_order)
+
                 ! Creating new communicator using the Cartesian topology
                 call MPI_CART_CREATE(MPI_COMM_WORLD, 2, (/num_procs_x, num_procs_y/), (/.true., .true./), .false., MPI_COMM_CART, &
                                      & ierr)
@@ -1804,6 +1809,8 @@ contains
             ! Optimal processor topology
             num_procs_x = num_procs
 
+            if (amr_weighted_decomp) call s_weighted_topology(num_stcls_min*recon_order)
+
             ! Creating new communicator using the Cartesian topology
             call MPI_CART_CREATE(MPI_COMM_WORLD, 1, (/num_procs_x/), (/.true./), .false., MPI_COMM_CART, ierr)
 
@@ -1811,33 +1818,16 @@ contains
             call MPI_CART_COORDS(MPI_COMM_CART, proc_rank, 1, proc_coords, ierr)
         end if
 
-        ! Global Parameters for x-direction - equal split via the box layer
-        block
-            integer, allocatable :: off_x(:), off_y(:), off_z(:)
-            integer              :: coords3(3)
-            type(t_box)          :: box
-            ! explicit allocate (Intel's -assume norealloc_lhs makes assignment to an unallocated allocatable undefined); collapsed
-            ! dims get [0,1] since num_procs_y/z are uninitialized there
-            allocate (off_x(0:num_procs_x)); off_x = f_equal_splits(m_glb + 1, num_procs_x)
-            if (n_glb > 0) then
-                allocate (off_y(0:num_procs_y)); off_y = f_equal_splits(n_glb + 1, num_procs_y)
-            else
-                allocate (off_y(0:1)); off_y = [integer::0,1]
-            end if
-            if (p_glb > 0) then
-                allocate (off_z(0:num_procs_z)); off_z = f_equal_splits(p_glb + 1, num_procs_z)
-            else
-                allocate (off_z(0:1)); off_z = [integer::0,1]
-            end if
-            coords3 = 0
-            coords3(1:num_dims) = proc_coords
-            box = f_box_from_splits(off_x, off_y, off_z, coords3)
-            rem_cells = mod(m_glb + 1, num_procs_x)
-            m = box%hi(1) - box%lo(1)
-            start_idx(1) = box%lo(1)
-            if (n_glb > 0) then; n = box%hi(2) - box%lo(2); start_idx(2) = box%lo(2); end if
-            if (p_glb > 0) then; p = box%hi(3) - box%lo(3); start_idx(3) = box%lo(3); end if
-        end block
+        ! Global Parameters for x-direction, and the local extents of every direction from the cut planes
+        call s_set_proc_off(num_stcls_min*recon_order)
+        rem_cells = mod(m_glb + 1, num_procs_x)
+        start_idx(1) = proc_off(proc_coords(1), 1); m = proc_off(proc_coords(1) + 1, 1) - start_idx(1) - 1
+        if (n_glb > 0) then
+            start_idx(2) = proc_off(proc_coords(2), 2); n = proc_off(proc_coords(2) + 1, 2) - start_idx(2) - 1
+        end if
+        if (p_glb > 0) then
+            start_idx(3) = proc_off(proc_coords(3), 3); p = proc_off(proc_coords(3) + 1, 3) - start_idx(3) - 1
+        end if
 
         rem_cells_by_dim(1) = rem_cells
 
@@ -1876,9 +1866,136 @@ contains
                 end do
             end do
         end do
+#else
+        call s_set_proc_off(1)
 #endif
 
     end subroutine s_mpi_decompose_computational_domain
+
+    !> Set the cut planes proc_off of the rank grid num_procs_x/y/z, each rank keeping at least wmin cells per direction.
+    subroutine s_set_proc_off(wmin)
+
+        integer, intent(in) :: wmin
+        integer             :: np(3)
+
+        np = 1; np(1) = num_procs_x
+        if (n_glb > 0) np(2) = num_procs_y
+        if (p_glb > 0) np(3) = num_procs_z
+        if (allocated(proc_off)) deallocate (proc_off)
+        allocate (proc_off(0:maxval(np),3))
+        call s_proc_off_for(np, wmin, proc_off)
+
+    end subroutine s_set_proc_off
+
+    !> Cost of a cell under the static block relative to a bare one, less 1: its fine cells, times their steps per coarse step.
+    pure real(wp) function f_block_cell_cost() result(wt)
+        wt = real(amr_ref_ratio, wp)**(num_dims + merge(1, 0, amr_subcycle))
+
+    end function f_block_cell_cost
+
+    !> Cut planes off(0:np(d), d) of the rank grid np: equal cell counts, remainder to the first ranks; with amr_weighted_decomp,
+    !! equal cost instead (f_block_cell_cost), by each direction's cost profile.
+    pure subroutine s_proc_off_for(np, wmin, off)
+
+        integer, intent(in)  :: np(3), wmin
+        integer, intent(out) :: off(0:,:)
+        integer              :: g(3), d, e
+        real(wp)             :: a
+
+        g = [m_glb, n_glb, p_glb] + 1
+        off = 0
+        do d = 1, 3
+            if (amr_weighted_decomp .and. d <= num_dims) then
+                a = f_block_cell_cost()
+                do e = 1, num_dims  ! share of the cross-section the block covers
+                    if (e /= d) a = a*real(amr_block_end(e) - amr_block_beg(e) + 1, wp)/real(g(e), wp)
+                end do
+                off(0:np(d),d) = f_weighted_splits(g(d), np(d), amr_block_beg(d), amr_block_end(d), a, wmin)
+            else
+                off(0:np(d),d) = f_equal_splits(g(d), np(d))
+            end if
+        end do
+
+    end subroutine s_proc_off_for
+
+    !> Largest rank cost over the rank grid np with cut planes off, relative to the mean.
+    pure real(wp) function f_rank_imbalance(np, off) result(imb)
+        integer, intent(in) :: np(3), off(0:,:)
+        integer             :: c(3), c1, c2, c3, d, lo, hi
+        real(wp)            :: vol, ov, tot
+
+        imb = 0._wp
+        do c1 = 0, np(1) - 1
+            do c2 = 0, np(2) - 1
+                do c3 = 0, np(3) - 1
+                    c = [c1, c2, c3]
+                    vol = 1._wp; ov = 1._wp
+                    do d = 1, num_dims
+                        lo = off(c(d), d); hi = off(c(d) + 1, d) - 1
+                        vol = vol*real(hi - lo + 1, wp)
+                        ov = ov*real(max(min(hi, amr_block_end(d)) - max(lo, amr_block_beg(d)) + 1, 0), wp)
+                    end do
+                    imb = max(imb, vol + f_block_cell_cost()*ov)
+                end do
+            end do
+        end do
+        tot = 1._wp; ov = 1._wp
+        do d = 1, num_dims
+            tot = tot*real(off(np(d), d), wp)
+            ov = ov*real(amr_block_end(d) - amr_block_beg(d) + 1, wp)
+        end do
+        imb = imb*real(product(np), wp)/(tot + f_block_cell_cost()*ov)
+
+    end function f_rank_imbalance
+
+    !> Rank grid for amr_weighted_decomp: of the factorizations of num_procs that keep wmin cells per rank and direction, the
+    !! smallest largest rank cost; of those within 2% of it, the smallest area of cut planes.
+    subroutine s_weighted_topology(wmin)
+
+        integer, intent(in)  :: wmin
+        integer              :: np(3), best(3), g(3), i, j, d, pass
+        integer, allocatable :: off(:,:)
+        real(wp)             :: imb, area, imb_min, imb_best, area_best
+
+        g = [m_glb, n_glb, p_glb] + 1
+        allocate (off(0:num_procs,3))
+        best = 0; imb_min = huge(1._wp); area_best = huge(1._wp)
+        do pass = 1, 2
+            do i = 1, num_procs
+                if (mod(num_procs, i) /= 0) cycle
+                do j = 1, num_procs/i
+                    if (mod(num_procs/i, j) /= 0) cycle
+                    np = [i, j, num_procs/(i*j)]
+                    if (any(np(num_dims + 1:) > 1) .or. any(np > 1 .and. np*wmin > g)) cycle
+                    call s_proc_off_for(np, wmin, off)
+                    imb = f_rank_imbalance(np, off)
+                    if (pass == 1) then
+                        imb_min = min(imb_min, imb)
+                    else if (imb <= 1.02_wp*imb_min) then
+                        area = 0._wp
+                        do d = 1, num_dims
+                            area = area + real(np(d) - 1, wp)*product(real(g, wp))/real(g(d), wp)
+                        end do
+                        if (area < area_best) then
+                            best = np; area_best = area; imb_best = imb
+                        end if
+                    end if
+                end do
+            end do
+        end do
+        if (best(1) == 0) call s_mpi_abort('amr_weighted_decomp: no rank grid of num_procs ranks keeps enough cells per rank ' &
+            & // 'for the reconstruction stencil. Exiting.')
+        num_procs_x = best(1); num_procs_y = best(2); num_procs_z = best(3)
+        if (proc_rank == 0) print '(A,I0,A,I0,A,I0,A,F6.3)', ' [amr] weighted decomposition: ', best(1), ' x ', best(2), ' x ', &
+            & best(3), ' ranks, largest/mean rank cost ', imb_best
+        if (proc_rank == 0) then
+            call s_proc_off_for(best, wmin, off)
+            do d = 1, num_dims
+                print '(A,I0,A,*(1X,I0))', ' [amr] cut planes, direction ', d, ':', off(0:best(d),d)
+            end do
+        end if
+
+    end subroutine s_weighted_topology
 
     !> Apply executable-configured output and local-domain policies after the shared Cartesian decomposition.
     subroutine s_apply_decomposition_policies(proc_counts, remainders, local_cells, global_cells, write_silo_ghost_offsets, &

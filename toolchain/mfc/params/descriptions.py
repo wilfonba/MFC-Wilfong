@@ -125,6 +125,7 @@ DESCRIPTIONS = {
     "amr_block_beg": "Refined-block start cell index per axis (level-0 index space; 0-based, inclusive). Required when amr = T",
     "amr_block_end": "Refined-block end cell index per axis (level-0 index space; 0-based, inclusive; block covers beg..end). Required when amr = T",
     "amr_regrid_int": "Steps between AMR regrid events (0 = static block)",
+    "amr_weighted_decomp": "Choose the MPI rank grid and its cut planes by cost, counting a static block's fine cells, so ranks hold equal work; one tile per rank; needs parallel_io = T",
     "amr_place_owner": "Place each refined block on the rank owning most of the coarse cells under it (load-capped at 5% above the mean) instead of the cost-weighted SFC cut",
     "amr_tag_abs": "Tag on the largest absolute density face jump (AMReX/PeleC dengrad) instead of the relative central difference; amr_tag_eps is then a density",
     "amr_tag_var": "Tags on: 1 density, 2 volume fraction of fluid 1, 3 speed, 4 pressure, 5 vorticity times dx, 6 temperature, 7 mass fraction of species amr_tag_species (3, 7 need amr_tag_abs)",
