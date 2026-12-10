@@ -579,6 +579,31 @@ Uses FYPP eval directive using `$:`
 
 </details>
 
+<details>
+ <summary><code>GPU_DISPATCH</code>: Call the device variant of an OpenMP-offload library routine</summary>
+
+**Macro Invocation**
+
+Uses FYPP eval directive using `$:`
+
+`$:GPU_DISPATCH()`
+
+**Additional information**
+
+- Emits `!$omp dispatch` in OpenMP builds and nothing otherwise (OpenACC has no equivalent).
+- The next statement must be exactly `x = f(...)` or `call s(...)`. ifx rejects any other form,
+  e.g. `s = s + f(...)`, with error #8989.
+- Used for the oneMKL DFTI calls of the Intel GPU FFT in `m_fftw.fpp`.
+
+**Example**
+
+```python
+ $:GPU_DISPATCH()
+ ierr = DftiComputeForward(fwd_plan_gpu, data_real_gpu, data_cmplx_gpu)
+```
+
+</details>
+
 
 ------------------------------------------------------------------------------------------
 
@@ -626,11 +651,13 @@ scalars or small arrays with explicit-shape dimensioning. This pattern is requir
 the `SF` indexing lambda used in solver loops is defined locally inside each solver's
 `#:for NORM_DIR` block and cannot be referenced from a helper.
 
-**AMD case-opt compatibility.** Under `--case-optimization` with the AMD backend, arrays that are sized by
-runtime parameters at compile time must be declared with an explicit constant bound. Use an explicit `n`
+**Fixed-bound compatibility (amdflang, Intel GPUs).** Without `--case-optimization`, amdflang builds and
+Intel GPU (ifx offload) builds must declare arrays sized by runtime parameters with an explicit constant bound.
+The fypp switch `FIXED_BOUNDS` (`USING_AMD` or an Intel GPU build) selects those declarations. Use an explicit `n`
 argument (e.g., `integer, intent(in) :: nf`) to dimension helpers as `dimension(nf)` instead of
 `dimension(num_fluids)`. See `s_compute_interface_reynolds` in `src/simulation/m_riemann_state.fpp` for
-the `#:if not MFC_CASE_OPTIMIZATION and USING_AMD` guard pattern. The guard is placed on the
+the `#:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS` guard pattern. Never guard on `USING_AMD` alone: the
+source lint rejects it, because Intel GPU builds would keep runtime-sized locals, which IGC miscompiles. The guard is placed on the
 dummy-argument declaration in the helper's definition, with matching guards on the callers' local
 declarations so that the actual and dummy bounds agree.
 
@@ -905,7 +932,8 @@ can therefore be removed once CI no longer uses 24.3.
 
 A temporary whose size or layout amdflang cannot fix at compile time becomes a per-thread device heap
 allocation (`__llvm_libc::gpu::allocate`, `malloc`, or `__kmpc_alloc_shared`) at every launch. CCE does the
-same for some of them (`__cray_device_alloc_vla`). Such a kernel can run 30x slower and use gigabytes of
+same for some of them (`__cray_device_alloc_vla`), and NVHPC does it for a `GPU_ROUTINE` local sized at run time
+(`DEVICE FORTRAN AUTO ALLOCATION FAILED` once the heap is exhausted). Such a kernel can run 30x slower and use gigabytes of
 extra device memory. Not every use of these forms allocates, but each one has in MFC. Inside a GPU
 kernel or `GPU_ROUTINE`, write the alternative instead:
 
@@ -927,6 +955,31 @@ Do not build with `-mmlir --enable-allocation-placement` or `-mmlir -fdynamic-he
 allocations. On AFAR they miscompile mapped runtime-sized automatic arrays (the kernel's reads and writes of
 them are deleted) until [llvm/llvm-project#244008](https://github.com/llvm/llvm-project/pull/244008) ships in
 an AFAR release.
+
+## Intel ifx (Intel GPUs) Notes
+
+Intel GPU builds use ifx OpenMP offload (`--gpu mp`), tested on ALCF Aurora (PVC) with oneAPI 2026.1.
+
+- **Compile kernels ahead of time.** With `MFC_INTEL_GPU_DEVICE` set (e.g. `pvc`, set by
+  `./mfc.sh load -c aurora -m g`), CMake compiles for `spir64_gen` with `-device $MFC_INTEL_GPU_DEVICE`.
+  Without it, the SPIR-V is JIT-compiled at every launch, which takes minutes for `simulation`.
+- **`-fp-model=precise`** is added unless `--fastmath` is given: ifx defaults to `-fp-model=fast`,
+  which moved a 6-equation relaxation result by 4e-11 on the GPU (CPU: 4e-15).
+- **Fixed bounds.** Intel GPU builds take the `FIXED_BOUNDS` path (see the trap below), so
+  without case optimization the amdflang limits apply: `num_fluids` <= 3, `nb` <= 3, `sys_size` <= 70.
+  pre_process and post_process are host-only and keep runtime bounds.
+- **Directives ifx rejects**, so ifx gets the amdflang branch of `omp_macros.fpp`:
+  `defaultmap(firstprivate:...)`, `bind(teams,parallel)`, and `declare target device_type(...)`
+  without an `enter`/`to` clause.
+- **Don't call `matmul` in a device routine.** Inlined into a target region, it crashes ifx 2026.1
+  at `-O1` and above (internal compiler error, segfault). Write the product out (`s_rotate` in `m_compute_levelset`).
+- **Host-only code reached from a kernel** (list-directed I/O, an abort routine) compiles cleanly,
+  then fails at the device link: ``UnsupportedVarArgFunction ... error running 'llvm-spirv'``, with no
+  source location.
+- **Warning #8627** ("The FROM map-type is ignored for INTENT(IN) dummy arguments") is wrong: the
+  update still copies. Do not widen intents for it.
+
+Standalone reproducers: <https://github.com/sbryngelson/compiler-bugs/tree/main/intel>.
 
 ## Silent-Failure Traps {#silent-failure-traps}
 
@@ -975,9 +1028,17 @@ the answer is wrong, or one backend diverges from all the others.
   whose routines all hold one small kernel (thousands of symbols, a 2-4K table) is at risk,
   and edits only move the crash. Keep a routine's kernel work in one kernel instead of
   splitting it into several small routines.
-- **The `USING_AMD` fypp guards are load-bearing for performance.** They swap a
+- **On Intel GPUs, runtime-sized locals in device routines give wrong answers.** IGC (oneAPI 2026.1)
+  miscompiles an automatic array such as `real(wp) :: a(num_fluids)` in a declare-target routine at
+  its default optimization: results come out Infinity or NaN, or slightly wrong. CPU ifx is correct.
+  The link prints `VLA has been detected, the private memory size is set to ...`. Raising
+  `IGC_ForcePerThreadPrivateMemorySize` does not help. This is why Intel GPU builds take the
+  `FIXED_BOUNDS` path. A new helper with a runtime-sized local that is not under a `FIXED_BOUNDS`
+  guard reproduces it, and no CI job runs on Intel GPUs.
+- **The `FIXED_BOUNDS` fypp guards are load-bearing for performance.** They swap a
   device-global array bound for a literal in `src/common/include/shared_parallel_macros.fpp`
-  and its use sites. On AFAR 24.3, `USING_AMD = False` (no case optimization) gives correct
+  and its use sites. On PVC they also halve grind time (the runtime-sized locals go to scratch).
+  On AFAR 24.3, `USING_AMD = False` (no case optimization) gives correct
   results but runs 4-5x slower. Private arrays sized by runtime globals move from registers
   to scratch. The WENO kernel goes from 0 to 400 B of scratch per thread and runs 11x
   slower, and the HLLC kernel runs 4.9x slower. On AFAR 23.2.x, this setting also produced
@@ -1034,6 +1095,14 @@ the answer is wrong, or one backend diverges from all the others.
   to 4.6 ms on a 20-particle cloud, +62 % per step), with correct results. Assign the
   expression to a local array first. Look for the remark in the build's `-Minfo` output, or
   for one kernel that dominates an `nsys` profile after a small change.
+- **In a kernel body, assign an array-valued function's result straight to a private array that is not
+  among its arguments.** When the result is used in an expression (`f_ib_cell_xyz(i, j, k) - center`) or
+  overwrites an argument (`r = f_cyl_to_cart(r)`), NVHPC 25.5 (OpenACC and OpenMP) puts the result in a
+  temporary in the host routine. The kernel then shares it across all threads, whether the call is inlined
+  or not. `-Minfo` lists it as a numbered copy of the result name, `default present(xyz8(:))` (OpenACC) or
+  `implicit map(tofrom:xyz8(:))` (OpenMP). In PR #2605, the IB marker kernels raced on this
+  temporary, and a sphere marked no cells. The moving-wall force of `s_accumulate_ib_face_fluxes` raced in
+  the same way. AMD and Cray were correct. Write `x = f(...)`, then `x = x - c`.
 - **Run `GPU_UPDATE(device=...)` and `GPU_ENTER_DATA` of static module data only after the
   rank is bound to its GPU.** `s_mpi_initialize` (`src/common/m_mpi_common.fpp`) updated
   `num_procs` and `proc_rank` on the device before `s_initialize_mpi_domain`

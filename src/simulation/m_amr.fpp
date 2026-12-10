@@ -18,6 +18,7 @@ module m_amr
 
     use m_derived_types  ! scalar_field, t_box, int_bounds_info
     use m_global_parameters
+    use m_amr_cyl
     use m_mpi_proxy, only: s_mpi_abort
     use m_mpi_common, only: s_mpi_allreduce_integer_min, s_mpi_allreduce_integer_max
     use m_ibm, only: s_ibm_alloc_fine
@@ -47,6 +48,8 @@ contains
 
         if (.not. amr) return
 
+        amr_cyl = cyl_coord
+        amr_cyl3 = cyl_coord .and. p > 0
 #ifdef MFC_GPU
         amr_fw_dev = rdma_mpi
 #endif
@@ -62,11 +65,14 @@ contains
         amr_seam_pairs_dirty = .true.; amr_seam_pairs_nblk = -1  ! force a seam-list build on the first fine-fine halo
         amr_mesh_epoch = amr_mesh_epoch + 1
 
+        call s_amr_init_axis()
         call s_amr_init_extents()
         call s_amr_init_report()
         call s_amr_scr_init()
         call s_amr_init_swap_buffers()
-        call s_amr_build_global_cb(0)  ! the fine-distribution owner rebuilds whole-block fine coordinates from these
+        ! the fine-distribution owner rebuilds whole-block fine coordinates from these; an axis block's ghosts read mirrored rows
+        call s_amr_build_global_cb(merge(buff_size, 0, amr_cyl))
+        call s_amr_init_cyl_weights()
         call s_amr_init_coarse_patch()
         ! the coarse decomposition is a structured split computed O(1) per rank by s_amr_rank_decomp; validate it against this rank
         call s_amr_validate_decomp()
@@ -77,6 +83,48 @@ contains
 
     end subroutine s_initialize_amr_module
 
+    !> 2D axisymmetric AMR: the axis BC code (0 for an annulus or Cartesian) and whether this rank's subdomain holds the axis.
+    impure subroutine s_amr_init_axis()
+
+        integer :: code_loc, code_glb
+
+        code_loc = 0
+        ! 3D cylindrical: the axis is BC_AXIS (the theta+pi partner); 2D axisymmetric: BC_REFLECTIVE or BC_AXIS
+        if (amr_cyl .and. (bc_y%beg == BC_AXIS .or. (p_glb == 0 .and. bc_y%beg == BC_REFLECTIVE))) then
+            if (abs(y_cb(-1)) <= epsilon(1._wp)*abs(y_cb(n))) code_loc = -bc_y%beg
+        end if
+        call s_mpi_allreduce_integer_max(code_loc, code_glb)
+        amr_axis_bc = -code_glb
+        amr_axis_rank = code_loc /= 0
+        $:GPU_UPDATE(device='[amr_cyl]')
+
+    end subroutine s_amr_init_axis
+
+    !> amr_cyl_g(j) = y_cc/dy and amr_cyl_h(j) = dy of global level-0 row j over the rows a patch reaches: mirrored below the axis,
+    !! extended at the uniform spacing past the other edges (only ghost children read those).
+    impure subroutine s_amr_init_cyl_weights()
+
+        integer :: j, ng
+
+        if (.not. amr_cyl) return
+        ng = buff_size + 2*amr_ref_ratio
+        @:ALLOCATE(amr_cyl_g(-ng:n_glb + ng), amr_cyl_h(-ng:n_glb + ng))
+        do j = 0, n_glb
+            amr_cyl_h(j) = amr_gycb(j) - amr_gycb(j - 1)
+            amr_cyl_g(j) = 0.5_wp*(amr_gycb(j - 1) + amr_gycb(j))/amr_cyl_h(j)
+        end do
+        do j = 1, ng
+            amr_cyl_g(n_glb + j) = amr_cyl_g(n_glb) + real(j, wp); amr_cyl_h(n_glb + j) = amr_cyl_h(n_glb)
+            if (amr_axis_bc /= 0) then
+                amr_cyl_g(-j) = -amr_cyl_g(j - 1); amr_cyl_h(-j) = amr_cyl_h(j - 1)
+            else
+                amr_cyl_g(-j) = amr_cyl_g(0) - real(j, wp); amr_cyl_h(-j) = amr_cyl_h(0)
+            end if
+        end do
+        $:GPU_UPDATE(device='[amr_cyl_g, amr_cyl_h]')
+
+    end subroutine s_amr_init_cyl_weights
+
     !> Block caps and preallocation extents. buff_size is unknown at checker time, so the geometric aborts live here.
     impure subroutine s_amr_init_extents()
 
@@ -84,10 +132,16 @@ contains
 
         call s_amr_compute_isect(amr_block_beg, amr_block_end)
 
-        ! the fine ghost shell and reflux outside cells must stay inside the global domain
-        if (amr_block_beg(1) < buff_size .or. amr_block_end(1) > m_glb - buff_size .or. (n_glb > 0 .and. (amr_block_beg(2) &
-            & < buff_size .or. amr_block_end(2) > n_glb - buff_size)) .or. (p_glb > 0 .and. (amr_block_beg(3) < buff_size &
-            & .or. amr_block_end(3) > p_glb - buff_size))) then
+        ! the fine ghost shell and reflux outside cells must stay inside the global domain; a block may rest on the axis, and a 3D
+        ! cylindrical block spans the whole (periodic) azimuth
+        if (amr_cyl3 .and. (amr_block_beg(3) /= 0 .or. amr_block_end(3) /= p_glb)) then
+            call s_mpi_abort('amr with 3D cylindrical coordinates: the block must span the whole azimuth (amr_block_beg(3) = 0, ' &
+                             & // 'amr_block_end(3) = p)')
+        end if
+        if (amr_block_beg(1) < buff_size .or. amr_block_end(1) > m_glb - buff_size .or. (n_glb > 0 .and. ((amr_block_beg(2) &
+            & < buff_size .and. .not. (amr_axis_bc /= 0 .and. amr_block_beg(2) == 0)) .or. amr_block_end(2) > n_glb - buff_size)) &
+            & .or. (p_glb > 0 .and. .not. amr_cyl3 .and. (amr_block_beg(3) < buff_size .or. amr_block_end(3) > p_glb - buff_size)) &
+            & ) then
             call s_mpi_abort('amr block must lie at least buff_size cells inside the domain boundaries')
         end if
 
@@ -120,6 +174,10 @@ contains
                 amr_maxc_fit(d) = min(amr_maxc(d), fit_d)
             end if
         end do
+        ! 3D cylindrical: blocks are never split in theta (one rank holds the whole azimuth: num_procs_z = 1)
+        if (amr_cyl3) then
+            amr_maxc(3) = p_glb + 1; amr_maxc_fit(3) = p_glb + 1
+        end if
         ! a static immersed-body block is never tiled, so the cap holds it (the check above bounds it by every local grid)
         if (ib .and. amr_regrid_int == 0) amr_maxc_fit = max(amr_maxc_fit, merge(amr_block_end - amr_block_beg + 1, 1, amr_dim))
 
@@ -140,7 +198,7 @@ contains
 
         nonuni = 0
         if (any(dx(0:m) /= dx(0))) nonuni = 1
-        if (n_glb > 0) then; if (any(dy(0:n) /= dy(0))) nonuni = 1; end if
+        if (n_glb > 0 .and. .not. amr_cyl) then; if (any(dy(0:n) /= dy(0))) nonuni = 1; end if
         if (p_glb > 0) then; if (any(dz(0:p) /= dz(0))) nonuni = 1; end if
         call s_mpi_allreduce_integer_max(nonuni, nonuni_glb)
         if (proc_rank /= 0) return
@@ -188,7 +246,7 @@ contains
         ! CCE OpenMP-offload: allocating a bare module-scope scalar_field array aborts (lib-4425); allocate a local, then
         ! move_alloc.
         allocate (tmp_cg(1:amr_nst))
-        @:ALLOCATE(amr_slab_tab(1:15, 1:64))
+        @:ALLOCATE(amr_slab_tab(1:17, 1:64))
         @:ALLOCATE(amr_cfl_rf(0:m, 0:n, 0:p))
         @:ALLOCATE(amr_cov_box(1:6, 1:amr_max_blocks))
         call move_alloc(tmp_cg, amr_cg)
@@ -236,7 +294,7 @@ contains
 
     end subroutine s_amr_init_first_blocks
 
-    !> Check the fixed AMR tag ranges (clusterer at 16384, keyed bands from 65536) against IB tags and MPI_TAG_UB.
+    !> Check the AMR tag ranges (clusterer at 16384, bands from 65536) against IB tags; fit band generations to MPI_TAG_UB.
     impure subroutine s_amr_init_tags()
 
 #ifdef MFC_MPI
@@ -251,7 +309,8 @@ contains
 #ifdef MFC_MPI
         call MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, tag_ub, tag_ub_set, ierr)
         @:ASSERT(tag_ub_set, "MPI_TAG_UB attribute unavailable")
-        @:ASSERT(amr_tag_base + amr_n_bands*65536 <= tag_ub, "AMR keyed-tag band space exceeds MPI_TAG_UB")
+        amr_tag_ngen = int(min(16_MPI_ADDRESS_KIND, (tag_ub + 1 - amr_tag_base)/(amr_n_bands*4096)))
+        @:ASSERT(amr_tag_ngen >= 2, "MPI_TAG_UB too small for the AMR keyed-tag bands")
 #endif
 
     end subroutine s_amr_init_tags
@@ -295,6 +354,9 @@ contains
         @:DEALLOCATE(amr_slab_tab)
         @:DEALLOCATE(amr_cfl_rf)
         @:DEALLOCATE(amr_cov_box)
+        if (allocated(amr_cyl_g)) then
+            @:DEALLOCATE(amr_cyl_g, amr_cyl_h)
+        end if
         if (allocated(amr_pc)) then
             @:DEALLOCATE(amr_pc)
         end if

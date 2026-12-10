@@ -40,6 +40,7 @@ done
 if [ -z "$u_c" ]; then
     log   "Select a system:"
     log   "$G""ORNL$W:    Ascent     (a) | Frontier (f) | Frontier CCE (fcce)"
+    log   "$R""ANL$W:     Aurora     (aurora)"
     log   "$B""LLNL $W:   Tuolumne   (t) | Tuolumne CCE (tcce)"
     log   "$C""ACCESS$W:  Bridges2   (b) | Expanse (e) | Delta  (d) | DeltaAI (dai)"
     log   "$Y""Gatech$W:  Phoenix    (p) | Phoenix IFX (pifx)"
@@ -50,7 +51,7 @@ if [ -z "$u_c" ]; then
     log   "$OR""Florida$W: HiPerGator (h)"
     log   "$C""WPI $W:   Turing   (turing)"
     log   "$R""AMD$W:     HPCFund  (amdfund)"
-    log_n "(${G}a${W}/${G}f${W}/${G}fcce${W}/${B}t${W}/${B}tcce${W}/${C}b${W}/${C}e${CR}/${C}d/${C}dai${CR}/${Y}p${CR}/${Y}pifx${CR}/${C}san${CR}/${R}r${CR}/${B}cc${CR}/${B}c${CR}/${B}n${CR}/${BR}o${CR}/${OR}h${CR}/${C}turing${CR}/${R}amdfund${CR}): "
+    log_n "(${G}a${W}/${G}f${W}/${G}fcce${W}/${R}aurora${W}/${B}t${W}/${B}tcce${W}/${C}b${W}/${C}e${CR}/${C}d/${C}dai${CR}/${Y}p${CR}/${Y}pifx${CR}/${C}san${CR}/${R}r${CR}/${B}cc${CR}/${B}c${CR}/${B}n${CR}/${BR}o${CR}/${OR}h${CR}/${C}turing${CR}/${R}amdfund${CR}): "
     read u_c
     log
 fi
@@ -205,6 +206,14 @@ if [ "$u_c" '!=' 'cc' ] && [ "$u_c" '!=' 'c' ]; then
 else
     module purge > /dev/null 2>&1
 fi
+
+# Module directories outside the system tree (e.g. a group-shared install); after the reset, which drops them
+USE_DIRS="$(__extract "$u_c-all-use") $(__extract "$u_c-$cg-use")"
+for _dir in $USE_DIRS; do
+    log " $ module use $_dir"
+    module use "$_dir"
+done
+unset _dir USE_DIRS
 
 # Collect the module names a line at a time. __extract() concatenates every
 # matching line, which would let one line's assignments swallow the next line's

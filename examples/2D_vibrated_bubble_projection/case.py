@@ -178,10 +178,10 @@ case = {
     "parallel_io": "T",
 }
 if args.explicit:
-    case.update({"low_Mach": 2, "surface_tension_model": "conservative"})
+    case.update({"low_Mach": 2, "surface_tension_model": "stress"})
 else:
     # The well-balanced surface tension model needs the projection's face pressure gradient
-    case.update({"proj_method": "T", "proj_max_acfl": 200, "diff_sts": "T", "diff_sts_max": 64, "surface_tension_model": "well_balanced"})
+    case.update({"proj_method": "T", "proj_max_acfl": 200, "diff_sts": "T", "diff_sts_max": 64, "surface_tension_model": "csf"})
 patches = [
     ({"geometry": 3, "x_centroid": 0.0, "y_centroid": 0.5 * Ly, "length_x": Lx, "length_y": Ly, "pres": p_water}, water),
     ({"geometry": 3, "x_centroid": 0.0, "y_centroid": H + 0.5 * (Ly - H), "length_x": Lx, "length_y": Ly - H, "pres": p_head, "alter_patch(1)": "T"}, gas),

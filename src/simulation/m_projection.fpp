@@ -153,7 +153,7 @@ contains
         faces_ready = .false.
         call s_projection_set_bounds()
 
-        well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_well_balanced
+        well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_csf
         $:GPU_UPDATE(device='[well_balanced_st]')
         if (well_balanced_st) then
             @:ALLOCATE(curv(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
@@ -1003,7 +1003,7 @@ contains
         integer, intent(in)                                                                 :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_L, alpha_R
         #:else
             real(wp), dimension(num_fluids) :: alpha_L, alpha_R
@@ -1092,7 +1092,7 @@ contains
             real(wp), dimension(num_species) :: rho_Y, Ys, h_RT
             real(wp)                         :: R_mix, T, cv
         #:endif
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho, alpha
@@ -1238,7 +1238,7 @@ contains
 
         $:GPU_ROUTINE(function_name='f_six_eqn_modulus', parallelism='[seq]', cray_inline=True)
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3), intent(in) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha_rho, alpha
@@ -1504,7 +1504,7 @@ contains
             real(wp), dimension(num_species) :: rho_Y, Ys
             real(wp)                         :: R_mix, T, cv
         #:endif
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho, alpha
@@ -1628,7 +1628,7 @@ contains
             real(wp), dimension(num_species) :: rho_Y, Ys
             real(wp)                         :: R_mix, T, cv, e_mix
         #:endif
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho, alpha

@@ -182,7 +182,7 @@ contains
         real(wp), intent(in) :: H_L, H_R          !< Left and right total enthalpies
         real(wp), intent(in) :: gamma_L, gamma_R  !< Left and right specific heat ratio functions
         real(wp), intent(in) :: qv_L, qv_R        !< Left and right reference energies
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max), intent(in) :: vel_L, vel_R
         #:else
             real(wp), dimension(num_vels), intent(in) :: vel_L, vel_R
@@ -646,10 +646,11 @@ contains
 
     end subroutine s_split_axis_flux
 
-    !> True on a rank whose bottom y edge is the axis of a cylindrical grid (as m_rhs's axis treatment)
+    !> True on a rank (or an AMR block, whose frame sets bc_y%beg) whose bottom y edge is the axis of a cylindrical grid (as m_rhs's
+    !! axis treatment)
     logical function f_cyl_axis()
 
-        f_cyl_axis = cyl_coord .and. (bc_y%beg == BC_REFLECTIVE .or. bc_y%beg == BC_AXIS) .and. .not. amr_in_fine_advance
+        f_cyl_axis = cyl_coord .and. (bc_y%beg == BC_REFLECTIVE .or. bc_y%beg == BC_AXIS)
 
     end function f_cyl_axis
 
@@ -814,7 +815,7 @@ contains
 
         ! Local variables
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max) :: avg_v_int  !< Averaged interface velocity (\f$v_x, v_y, v_z\f$) (grid directions).
             real(wp), dimension(num_dims_max) :: avg_dvdx_int  !< Averaged interface \f$\partial v_i/\partial x\f$ (grid dir 1).
             real(wp), dimension(num_dims_max) :: avg_dvdy_int  !< Averaged interface \f$\partial v_i/\partial y\f$ (grid dir 2).
@@ -1062,7 +1063,7 @@ contains
 
         ! Local variables
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             !> Averaged velocity gradient tensor `d(vel_i)/d(coord_j)`.
             real(wp), dimension(num_dims_max, num_dims_max) :: vel_grad_avg
             real(wp), dimension(num_dims_max, num_dims_max) :: current_tau_shear  !< Current shear stress tensor.
@@ -1232,7 +1233,7 @@ contains
         $:GPU_ROUTINE(parallelism='[seq]')
 
         ! Arguments
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max, num_dims_max), intent(in)  :: vel_grad_avg
             real(wp), dimension(num_dims_max, num_dims_max), intent(out) :: tau_shear_out
         #:else
@@ -1266,7 +1267,7 @@ contains
         ! Arguments
         real(wp), intent(in) :: Re_bulk
         real(wp), intent(in) :: divergence_v
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max, num_dims_max), intent(out) :: tau_bulk_out
         #:else
             real(wp), dimension(num_dims, num_dims), intent(out) :: tau_bulk_out
@@ -1288,7 +1289,7 @@ contains
 
         $:GPU_ROUTINE(function_name='s_compute_interface_reynolds', parallelism='[seq]', cray_inline=True)
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha_K
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha_K

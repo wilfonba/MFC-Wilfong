@@ -320,11 +320,6 @@ CONSTRAINTS = {
         "value_labels": {0: "unlimited", 1: "minmod", 2: "MC", 3: "Van Albada", 4: "Van Leer", 5: "SUPERBEE"},
         "names": {"unlimited": 0, "minmod": 1, "mc": 2, "van_albada": 3, "van_leer": 4, "superbee": 5},
     },
-    "surface_tension_model": {
-        "choices": [1, 2],
-        "value_labels": {1: "conservative", 2: "well-balanced"},
-        "names": {"conservative": 1, "well_balanced": 2},
-    },
     "int_comp": {
         "choices": [0, 1, 2],
         "value_labels": {0: "off", 1: "THINC", 2: "MTHINC"},
@@ -341,6 +336,11 @@ CONSTRAINTS = {
         "choices": [1, 2, 4, 5],
         "value_labels": {1: "HLL", 2: "HLLC", 4: "HLLD", 5: "Lax-Friedrichs"},
         "names": {"hll": 1, "hllc": 2, "hlld": 4, "lax_friedrichs": 5},
+    },
+    "surface_tension_model": {
+        "choices": [1, 2],
+        "value_labels": {1: "capillary stress", 2: "balanced-force CSF"},
+        "names": {"stress": 1, "csf": 2},
     },
     "wave_speeds": {
         "choices": [1, 2],
@@ -407,11 +407,10 @@ CONSTRAINTS = {
     "ramp_ratio": {"min": 1},
     # WENO
     "weno_eps": {"min": 0},
-    # MUSCL
-    "muscl_eps": {"min": 0},
     # Physics (must be non-negative)
     "R0ref": {"min": 0},
     "sigma": {"min": 0},
+    "curvature_cap": {"min": 0},
     # Counts (must be positive)
     "num_fluids": {"min": 1, "max": NF},
     "num_patches": {"min": 0, "max": NUM_PATCHES_MAX},
@@ -655,7 +654,7 @@ def _load():
     _r("recon_type", INT)
     _r("muscl_order", INT)
     _r("muscl_lim", INT)
-    _r("muscl_eps", REAL)
+    _r("muscl_char", LOG)
     _r("weno_eps", REAL, {"weno"}, math=r"\f$\varepsilon\f$")
     _r("teno_CT", REAL, {"weno"}, math=r"\f$C_T\f$")
     _r("wenoz_q", REAL, {"weno"})
@@ -702,6 +701,7 @@ def _load():
     _r("sigma", REAL, {"surface_tension"}, math=r"\f$\sigma\f$")
     _r("surface_tension", LOG, {"surface_tension"})
     _r("surface_tension_model", INT, {"surface_tension"})
+    _r("curvature_cap", REAL, {"surface_tension"})
 
     # Chemistry
     _r("cantera_file", STR, {"chemistry"})
@@ -1488,6 +1488,8 @@ _nv(
     "adv_n",
     "hypoelasticity",
     "surface_tension",
+    "surface_tension_model",
+    "curvature_cap",
     "relativity",
     "ib",
     "num_ibs",
@@ -1560,7 +1562,7 @@ _nv(
     "weno_Re_flux",
     "weno_Re_flux_compact",
     "null_weights",
-    "muscl_eps",
+    "muscl_char",
     "int_comp",
     "face_bound",
     "ic_eps",
@@ -1685,7 +1687,6 @@ _nv(
     "proj_mg_trunc",
     "proj_lag_corr",
     "proj_woods_modulus",
-    "surface_tension_model",
 )
 # post_process reads the `amr` flag (only) to overlay the refined fine blocks on the coarse
 # mesh; the fine-block geometry is recovered from the AMR restart file, not from these params.

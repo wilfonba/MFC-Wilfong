@@ -32,7 +32,8 @@ module m_riemann_solver_hllc
     use m_thermochem, only: gas_constant, get_mixture_molecular_weight, get_species_enthalpies_rt, molecular_weights
     use m_thermochem_state, only: get_mixture_caloric_state
     use m_riemann_state
-    use m_ibm, only: ib_markers, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, inj_alpha_trace
+    use m_ibm, only: ib_markers, ib_markers_fine, ibw_fine, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, &
+        & inj_alpha_trace
 
     implicit none
 
@@ -55,7 +56,7 @@ contains
         ! Compiled only when case optimization selects this solver
 
         #:if not MFC_CASE_OPTIMIZATION or riemann_solver in (-1, 2)
-            #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+            #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
                 real(wp), dimension(amd_num_fluids_max) :: alpha_rho_L, alpha_rho_R
                 real(wp), dimension(amd_num_fluids_max) :: alpha_L, alpha_R
                 real(wp), dimension(amd_num_fluids_max) :: alpha_lim_L, alpha_lim_R
@@ -96,7 +97,7 @@ contains
             real(wp)                             :: xi_L_m1, xi_R_m1  !< xi_L/R - 1, computed without cancellation
             real(wp)                             :: xi_M, xi_P
             real(wp)                             :: xi_MP, xi_PP
-            #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+            #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
                 real(wp), dimension(amd_nb_max) :: R0_L, R0_R
                 real(wp), dimension(amd_nb_max) :: V0_L, V0_R
                 real(wp), dimension(amd_nb_max) :: P0_L, P0_R
@@ -127,8 +128,9 @@ contains
             real(wp)               :: fw_a, fw_m  !< signed share of the wall rates, their mass flux
             !> without chemistry: signed normal velocity of an injection face; a fluid's volume fraction in it
             real(wp) :: fw_v, fw_al
-            integer  :: fw_f           !< without chemistry: the injected fluid (0 = impermeable)
-            integer  :: i, j, k, l, q  !< Generic loop iterators
+            integer  :: fw_f                !< without chemistry: the injected fluid (0 = impermeable)
+            real(wp) :: csf_dp_L, csf_dp_R  !< face capillary pressure sigma*kappa_f*c (surface_tension_model = 2)
+            integer  :: i, j, k, l, q       !< Generic loop iterators
 
             ! HLLC star-state helpers
             ! Constant upper bound: sys_size is a runtime value even under case optimization (a per-thread heap array)
@@ -865,7 +867,7 @@ contains
                                 & 'H_avg', 'c_L', 'c_R', 'c_avg', 's_P', 's_M', 'xi_P', 'xi_M', 'xi_L']
                             #:set _hllc_s4 = ['xi_R', 'xi_L_m1', 'xi_R_m1', 'Ms_L', 'Ms_R', 'pres_SL', 'pres_SR', 's_L', 's_R', &
                                 & 's_S', 'vel_avg_rms', 'pcorr']
-                            #:set _hllc_s5 = ['ib_fw', 'fw_o', 'fw_a', 'fw_m', 'fw_v', 'fw_al', 'fw_f']
+                            #:set _hllc_s5 = ['ib_fw', 'fw_o', 'fw_a', 'fw_m', 'fw_v', 'fw_al', 'fw_f', 'csf_dp_L', 'csf_dp_R']
                             #:set _hllc_a1 = ['vel_L', 'vel_R', 'Re_L', 'Re_R', 'alpha_L', 'alpha_R', 'alpha_rho_L', 'alpha_rho_R', &
                                 & 'alpha_lim_L', 'alpha_lim_R']
                             #:set _hllc_a2 = ['Ys_L', 'Ys_R', 'Xs_L', 'Xs_R', 'Gamma_iL', 'Gamma_iR', 'Cp_iL', 'Cp_iR', 'R_species', &
@@ -928,6 +930,20 @@ contains
 
                                         pres_L = qL_prim_rs_vf(${SF('')}$, eqn_idx%E)
                                         pres_R = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%E)
+
+                                        #:if not HYPO
+                                            ! Balanced-force CSF: the face capillary pressure sigma*kappa_f*c of each side. The wave
+                                            ! speeds and the momentum flux take the pressure less it, the energy and the sound
+                                            ! speed the pressure itself.
+                                            csf_dp_L = 0._wp; csf_dp_R = 0._wp
+                                            if (surface_tension) then
+                                                if (surface_tension_model == surface_tension_model_csf) then
+                                                    csf_dp_L = sigma*f_csf_face_kappa(${NORM_DIR}$, ${SF('')}$)
+                                                    csf_dp_R = csf_dp_L*qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%c)
+                                                    csf_dp_L = csf_dp_L*qL_prim_rs_vf(${SF('')}$, eqn_idx%c)
+                                                end if
+                                            end if
+                                        #:endif
 
                                         #:if HYPO
                                             $:GPU_LOOP(parallelism='[seq]')
@@ -1121,6 +1137,11 @@ contains
                                             call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
                                                                            & vel_R(dir_idx(1)))
                                         end if
+
+                                        #:if not HYPO
+                                            pres_L = pres_L - csf_dp_L
+                                            pres_R = pres_R - csf_dp_R
+                                        #:endif
 
                                         if (wave_speeds == wave_speeds_direct) then
                                             #:if HYPO
@@ -1375,6 +1396,17 @@ contains
                                                        & + s_P*(E_R*xi_R_m1 + xi_R*(s_S - vel_R(dir_idx(1)))*(rho_R*s_S &
                                                        & + pres_R/(s_R - vel_R(dir_idx(1)))))) + merge(1._wp, 0._wp, &
                                                        & s_L < 0._wp)*merge(1._wp, 0._wp, s_R > 0._wp)*pcorr*s_S
+
+                                            ! Balanced-force CSF: the energy flux carries the physical pressure, so the capillary
+                                            ! pressure goes back in, with the face velocity of the colour flux
+                                            if (surface_tension) then
+                                                if (surface_tension_model == surface_tension_model_csf) then
+                                                    flux_rs_vf(${SF('')}$, eqn_idx%E) = flux_rs_vf(${SF('')}$, &
+                                                               & eqn_idx%E) + xi_M*csf_dp_L*(vel_L(dir_idx(1)) + s_M*xi_L_m1) &
+                                                               & + xi_P*csf_dp_R*(vel_R(dir_idx(1)) + s_P*xi_R_m1)
+                                                    csf_pc_face%sf(${SF('')}$) = xi_M*csf_dp_L + xi_P*csf_dp_R
+                                                end if
+                                            end if
                                         #:endif
 
                                         ! VOLUME FRACTION FLUX.
@@ -1423,11 +1455,17 @@ contains
                                         #:if not HYPO
                                             ib_fw = .false.
                                             if (ib_flux_wall) then
-                                                if ((ib_markers%sf(${SF('')}$) == 0) .neqv. (ib_markers%sf(${SF(' + 1')}$) == 0)) &
-                                                    & then
+                                                ! an AMR fine slab's markers are ib_markers_fine
+                                                if (ibw_fine) then
+                                                    ib_fw = (ib_markers_fine%sf(${SF('')}$) == 0) &
+                                                             & .neqv. (ib_markers_fine%sf(${SF(' + 1')}$) == 0)
+                                                    fw_o = merge(0, 1, ib_markers_fine%sf(${SF('')}$) /= 0)
+                                                else
+                                                    ib_fw = (ib_markers%sf(${SF('')}$) == 0) .neqv. (ib_markers%sf(${SF(' + 1')}$) &
+                                                             & == 0)
                                                     fw_o = merge(0, 1, ib_markers%sf(${SF('')}$) /= 0)
-                                                    ib_fw = ib_wall_src(ibw_a)%sf(${SF(' + fw_o')}$) > 0._wp
                                                 end if
+                                                if (ib_fw) ib_fw = ib_wall_src(ibw_a)%sf(${SF(' + fw_o')}$) > 0._wp
                                             end if
                                             if (ib_fw) then
                                                 fw_a = real(1 - 2*fw_o, &
@@ -1719,7 +1757,7 @@ contains
                 end if
             end if
 
-            if (surface_tension) then
+            if (surface_tension .and. surface_tension_model == surface_tension_model_stress) then
                 call s_compute_capillary_source_flux(norm_dir, isx, isy, isz)
             end if
         #:endif

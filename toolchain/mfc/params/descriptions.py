@@ -74,12 +74,14 @@ DESCRIPTIONS = {
     "recon_type": "Reconstruction type",
     "muscl_order": "Order of MUSCL reconstruction",
     "muscl_lim": "MUSCL limiter type",
-    "muscl_eps": "MUSCL limiter slope-product threshold",
+    "muscl_char": "Limit MUSCL slopes of pressure, normal velocity and partial densities in characteristic variables",
     # Riemann solver
     "riemann_solver": "Riemann solver",
     "wave_speeds": "Wave speed estimates",
     "avg_state": "Average state for Riemann solver",
     "low_Mach": "Low Mach number correction",
+    "surface_tension_model": "Surface tension model: capillary stress (1) or balanced-force CSF (2)",
+    "curvature_cap": "Largest interface curvature times the local cell width; the capillary force is capped above it",
     # Boundary conditions
     "bc_x%beg": "Boundary condition at x-begin (-1=periodic, -2=reflective, -3=symmetric, etc.)",
     "bc_x%end": "Boundary condition at x-end",
@@ -203,7 +205,6 @@ DESCRIPTIONS = {
     "igr_order": "Implicit gradient reconstruction order",
     "poly_sigma": "Polydisperse distribution standard deviation",
     "sigma": "Surface tension coefficient",
-    "surface_tension_model": "Surface tension model: 1 conservative (capillary stress tensor), 2 well-balanced (face CSF, proj_method only)",
     "Bx0": "Background magnetic field in x-direction",
     "relax": "Enable relaxation terms",
     "adv_n": "Enable advection of number density",

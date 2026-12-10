@@ -92,7 +92,7 @@ print(
             "fluid_pp(2)%Re(1)": 1.0 / mu_g,
             "surface_tension": "T",
             "sigma": sigma,
-            "surface_tension_model": "conservative" if args.explicit else "well_balanced",
+            "surface_tension_model": "stress" if args.explicit else "csf",
             "format": 1,
             "precision": 2,
             "prim_vars_wrt": "T",

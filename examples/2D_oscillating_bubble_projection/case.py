@@ -72,7 +72,7 @@ print(
             "surface_tension": "T",
             "sigma": sigma,
             # The well-balanced model needs the projection's face pressure gradient
-            "surface_tension_model": "conservative" if args.explicit else "well_balanced",
+            "surface_tension_model": "stress" if args.explicit else "csf",
             "format": 1,
             "precision": 2,
             "prim_vars_wrt": "T",

@@ -448,7 +448,7 @@ data.update(
         "surface_tension": "T",
         "sigma": sigma,
         # The well-balanced model needs the projection's face pressure gradient
-        "surface_tension_model": "conservative" if args.explicit else "well_balanced",
+        "surface_tension_model": "stress" if args.explicit else "csf",
     }
 )
 

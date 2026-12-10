@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser(description="2D dam break against an obstacle, 
 parser.add_argument("--ppa", type=int, default=40, help="cells per column width a (default: %(default)s)")
 parser.add_argument("--cfl", type=float, default=0.25, help="cfl_target: advective with the projection, acoustic with --explicit (default: %(default)s)")
 parser.add_argument("--explicit", action="store_true", help="explicit HLLC at the acoustic limit instead, as a control")
-parser.add_argument("--st-model", default="well_balanced", choices=["conservative", "well_balanced"], help="surface_tension_model (default: %(default)s)")
+parser.add_argument("--st-model", default="csf", choices=["stress", "csf"], help="surface_tension_model (default: %(default)s)")
 args, _ = parser.parse_known_args()
 
 a = 0.146
@@ -75,7 +75,7 @@ print(
             "surface_tension": "T",
             "sigma": sigma,
             # The well-balanced model needs the projection's face pressure gradient
-            "surface_tension_model": "conservative" if args.explicit else args.st_model,
+            "surface_tension_model": "stress" if args.explicit else args.st_model,
             "bf_y": "T",
             "g_y": -g,
             "k_y": 0.0,
