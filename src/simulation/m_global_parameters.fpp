@@ -451,7 +451,8 @@ contains
         integer             :: c, e, ext, loc(3)
 
         cap = amr_max_grid_size
-        if (amr_regrid_int /= 0 .or. f_amr_ib_whole()) return
+        ! (a nested level's cap is amr_ref_ratio**(level - 1) times its extent: leave it amr_max_grid_size)
+        if (amr_regrid_int /= 0 .or. f_amr_ib_whole() .or. amr_max_level > 1) return
         ext = amr_block_end(d) - amr_block_beg(d) + 1
         if (amr_weighted_decomp) then
             loc = [m, n, p]
