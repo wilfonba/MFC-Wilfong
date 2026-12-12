@@ -815,13 +815,14 @@ contains
         coll_dt_local = huge(1.0_wp)
         bad_cell = 0
         pw1 = amr_cfl_pow(1); pw2 = amr_cfl_pow(2); pw3 = amr_cfl_pow(3)
-        ! One loop body, two kernels: without amr it is the plain CFL loop, so the non-AMR dt does not depend on the AMR terms
+        call s_reserve_cell_crit()
+        ! One loop body, two kernels: without amr it is the plain CFL loop, so the non-AMR dt does not depend on the AMR terms. The
+        ! candidates go to cell_crit and are reduced below (see cell_crit)
         #:for ON_AMR in [False, True]
             if (amr .eqv. ${'.true.' if ON_AMR else '.false.'}$) then
                 $:GPU_PARALLEL_LOOP(collapse=3, firstprivate=('[pw1, pw2, pw3]' if ON_AMR else None), private='[vel, alpha, &
                                     & alpha_rho, Re, Dth, rho, vel_sum, pres, gamma, pi_inf, c, qv, fl, max_dt, is_fluid_cell, &
-                                    & Ys, Re_chem, T_cell' + (', rf' if ON_AMR else '') + ']', reduction='[[icfl_dt_local, &
-                                    & vcfl_dt_local, ccfl_dt_local, tcfl_dt_local], [bad_cell]]', reductionOp='[min, max]')
+                                    & Ys, Re_chem, T_cell' + (', rf' if ON_AMR else '') + ']')
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
@@ -829,6 +830,7 @@ contains
                             ! dt.
                             is_fluid_cell = .true.
                             if (ib) is_fluid_cell = (ib_markers%sf(j, k, l) == 0)
+                            max_dt = huge(1._wp)
 
                             if (is_fluid_cell) then
                                 if (igr) then
@@ -889,22 +891,35 @@ contains
                                     max_dt(3) = max_dt(3)/rf**pw3
                                     max_dt(4) = max_dt(4)/rf**pw2
                                 #:endif
-
-                                ! min() drops a NaN candidate, so a cell with a NaN or non-positive dt would otherwise vanish from
-                                ! the reduction and dt would come from the cells still valid.
-                                if (.not. (max_dt(1) > 0._wp)) bad_cell = max(bad_cell, 1 + j + (m + 1)*(k + (n + 1)*l))
-
-                                icfl_dt_local = min(icfl_dt_local, max_dt(1))
-                                vcfl_dt_local = min(vcfl_dt_local, max_dt(2))
-                                ccfl_dt_local = min(ccfl_dt_local, max_dt(3))
-                                tcfl_dt_local = min(tcfl_dt_local, max_dt(4))
                             end if
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do fl = 1, 4
+                                cell_crit(j, k, l, fl) = max_dt(fl)
+                            end do
                         end do
                     end do
                 end do
                 $:END_GPU_PARALLEL_LOOP()
             end if
         #:endfor
+
+        $:GPU_PARALLEL_LOOP(collapse=3, reduction='[[icfl_dt_local, vcfl_dt_local, ccfl_dt_local, tcfl_dt_local], [bad_cell]]', &
+                            & reductionOp='[min, max]')
+        do l = 0, p
+            do k = 0, n
+                do j = 0, m
+                    ! min() drops a NaN candidate, so a cell with a NaN or non-positive dt would otherwise vanish from the reduction
+                    ! and dt would come from the cells still valid.
+                    if (.not. (cell_crit(j, k, l, 1) > 0._wp)) bad_cell = max(bad_cell, 1 + j + (m + 1)*(k + (n + 1)*l))
+
+                    icfl_dt_local = min(icfl_dt_local, cell_crit(j, k, l, 1))
+                    vcfl_dt_local = min(vcfl_dt_local, cell_crit(j, k, l, 2))
+                    ccfl_dt_local = min(ccfl_dt_local, cell_crit(j, k, l, 3))
+                    tcfl_dt_local = min(tcfl_dt_local, cell_crit(j, k, l, 4))
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
 
         if (bad_cell > 0) call s_abort_on_bad_dt_cell(bad_cell - 1)
 

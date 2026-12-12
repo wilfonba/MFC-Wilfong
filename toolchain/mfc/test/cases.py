@@ -715,7 +715,8 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, "Conduction", conduction))
         # 100x the conductivity, past the explicit limit, super-time-stepped
         sts = {f"fluid_pp({i})%k_therm": 100 * conduction[f"fluid_pp({i})%k_therm"] for i in [1, 2]}
-        cases.append(define_case_d(stack, ["Conduction", "diff_sts=T"], {**conduction, **adap, **sts, "proj_max_acfl": 5.0, "diff_sts": "T"}))
+        # CPU and GPU differ by 1.2e-12 in 1D (NVHPC 26.3), round-off through the adaptive step and the pressure solve
+        cases.append(define_case_d(stack, ["Conduction", "diff_sts=T"], {**conduction, **adap, **sts, "proj_max_acfl": 5.0, "diff_sts": "T"}, override_tol=1e-11))
         if len(dimInfo[0]) == 2:
             # A ramped Dirichlet inflow at x = 0 and a pressure outlet at x = 1, between no-slip walls
             inflow = {"bc_x%beg": -17, "bc_x%end": -3, "bc_y%beg": -16, "bc_y%end": -16, "bc_x%pres_out": 0.1, "bc_x%vel_in_ramp": 1e-3, "patch_icpp(1)%vel(1)": 0.5}

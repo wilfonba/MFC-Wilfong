@@ -35,7 +35,7 @@ module m_data_output
         & s_write_run_time_information, s_write_data_files, s_write_serial_data_files, s_write_parallel_data_files, &
         & s_write_ib_data_file, s_write_probe_files, s_write_ib_state_file, s_write_ib_history, s_close_ib_history, &
         & s_close_run_time_information_file, s_close_probe_files, s_finalize_data_output_module, s_initialize_lag_output, &
-        & s_write_lag_particle_evol_if_due, s_write_lag_step_output, s_write_lag_save_data, s_create_D_dir
+        & s_write_lag_particle_evol_if_due, s_write_lag_step_output, s_write_lag_save_data, s_create_D_dir, s_reserve_cell_crit
 
     !> @name ICFL, VCFL, CCFL, TCFL, and Rc stability criteria extrema over all the time-steps
     !> @{
@@ -59,6 +59,11 @@ module m_data_output
     !> @}
 
     type(scalar_field), allocatable, dimension(:) :: q_cons_temp_ds
+
+    !> Per-cell dt candidates (s_compute_dt) or stability criteria (s_write_run_time_information), reduced by a second, call-free
+    !! kernel: with private arrays passed to device routines, NVHPC 26.3 reduces only the last reduction variable over all cells
+    real(wp), allocatable, dimension(:,:,:,:), public :: cell_crit
+    $:GPU_DECLARE(create='[cell_crit]')
 
     !> Per-body history files, one fixed-width text record per body per recorded step (s_write_ib_record): reals per record, and the
     !! units held open for the run (-1 until the first write)
@@ -214,6 +219,7 @@ contains
         real(wp)               :: pw1, pw2, pw3  !< amr_cfl_pow (scalars for the kernel)
         logical                :: amr_on  !< host copy of amr for the kernel
         real(wp)               :: mu_frac, mu_frac_max_loc, mu_frac_max_glb  !< Compression as a fraction of the EOS limit
+        real(wp)               :: mu_max, acfl  !< Cell values of mu_frac and the acoustic CFL
         integer                :: fl  !< Fluid loop iterator
         logical                :: include_cell  !< Cell is fluid, not ghost/inside an IB
         real(wp), dimension(4) :: stab_max_loc, stab_max_glb  !< Max-reduced criteria (ICFL, VCFL, CCFL, TCFL), packed
@@ -228,17 +234,18 @@ contains
         mu_frac_max_loc = 0._wp
         acfl_max_loc = 0._wp
         pw1 = amr_cfl_pow(1); pw2 = amr_cfl_pow(2); pw3 = amr_cfl_pow(3); amr_on = amr
-        ! Computing Stability Criteria at Current Time-step
+        call s_reserve_cell_crit()
+        ! Computing Stability Criteria at Current Time-step: per cell, then reduced (see cell_crit)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, vel, alpha, alpha_rho, Re, Dth, rho, vel_sum, pres, gamma, pi_inf, c, &
-                            & qv, icfl, vcfl, Rc, ccfl, tcfl, fl, mu_frac, include_cell]', reduction='[[icfl_max_loc, &
-                            & vcfl_max_loc, ccfl_max_loc, tcfl_max_loc, mu_frac_max_loc, acfl_max_loc], [Rc_min_loc]]', &
-                            & reductionOp='[max, min]', firstprivate='[pw1, pw2, pw3, amr_on]')
+                            & qv, icfl, vcfl, Rc, ccfl, tcfl, fl, mu_frac, mu_max, acfl, include_cell]', firstprivate='[pw1, pw2, &
+                            & pw3, amr_on]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
                     ! exclude cells inside of immersed boundaries
                     include_cell = .true.
                     if (ib) include_cell = (ib_markers%sf(j, k, l) == 0)
+                    icfl = 0._wp; vcfl = 0._wp; ccfl = 0._wp; tcfl = 0._wp; mu_max = 0._wp; acfl = 0._wp; Rc = huge(1._wp)
                     if (include_cell) then
                         call s_compute_cell_state(q_prim_vf, pres, rho, gamma, pi_inf, Re, alpha, alpha_rho, vel, vel_sum, qv, j, &
                                                   & k, l)
@@ -249,7 +256,7 @@ contains
                         if (proj_method) then
                             call s_compute_stability_from_dt(vel, c, rho, Re, alpha, alpha_rho, Dth, j, k, l, icfl, vcfl, Rc, &
                                                              & ccfl, tcfl)
-                            acfl_max_loc = max(acfl_max_loc, icfl)
+                            acfl = icfl
                             c = 0._wp
                         end if
 
@@ -262,7 +269,7 @@ contains
                                 if (eoss(fl) == eos_mie_gruneisen) then
                                     mu_frac = (alpha_rho(fl)/max(alpha(fl), &
                                                & sgm_eps)/eos_coeffs(fl)%rho0 - 1._wp)/eos_coeffs(fl)%mu_max
-                                    mu_frac_max_loc = max(mu_frac_max_loc, mu_frac)
+                                    mu_max = max(mu_max, mu_frac)
                                 end if
                             end do
                         end if
@@ -284,7 +291,7 @@ contains
 
                         ! Acoustics are implicit under the projection: report their CFL, then make ICFL advective (Cartesian only)
                         if (proj_method) then
-                            acfl_max_loc = max(acfl_max_loc, icfl)
+                            acfl = max(acfl, icfl)
                             icfl = dt*abs(vel(1))/dx(j)
                             if (n > 0) icfl = max(icfl, dt*abs(vel(2))/dy(k))
                             #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
@@ -292,13 +299,31 @@ contains
                             #:endif
                         end if
                         if (amr_on) call s_amr_scale_stability(amr_cfl_rf(j, k, l), pw1, pw2, pw3, icfl, vcfl, Rc, ccfl, tcfl)
-
-                        icfl_max_loc = max(icfl_max_loc, icfl)
-                        vcfl_max_loc = max(vcfl_max_loc, merge(vcfl, 0.0_wp, viscous))
-                        ccfl_max_loc = max(ccfl_max_loc, merge(ccfl, 0.0_wp, surface_tension))
-                        tcfl_max_loc = max(tcfl_max_loc, tcfl)
-                        Rc_min_loc = min(Rc_min_loc, merge(Rc, huge(1.0_wp), viscous))
+                        if (.not. viscous) then
+                            vcfl = 0._wp; Rc = huge(1._wp)
+                        end if
+                        if (.not. surface_tension) ccfl = 0._wp
                     end if
+                    cell_crit(j, k, l, 1) = icfl; cell_crit(j, k, l, 2) = vcfl; cell_crit(j, k, l, 3) = ccfl
+                    cell_crit(j, k, l, 4) = tcfl; cell_crit(j, k, l, 5) = mu_max; cell_crit(j, k, l, 6) = acfl
+                    cell_crit(j, k, l, 7) = Rc
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+        $:GPU_PARALLEL_LOOP(collapse=3, reduction='[[icfl_max_loc, vcfl_max_loc, ccfl_max_loc, tcfl_max_loc, mu_frac_max_loc, &
+                            & acfl_max_loc], [Rc_min_loc]]', reductionOp='[max, min]')
+        do l = 0, p
+            do k = 0, n
+                do j = 0, m
+                    icfl_max_loc = max(icfl_max_loc, cell_crit(j, k, l, 1))
+                    vcfl_max_loc = max(vcfl_max_loc, cell_crit(j, k, l, 2))
+                    ccfl_max_loc = max(ccfl_max_loc, cell_crit(j, k, l, 3))
+                    tcfl_max_loc = max(tcfl_max_loc, cell_crit(j, k, l, 4))
+                    mu_frac_max_loc = max(mu_frac_max_loc, cell_crit(j, k, l, 5))
+                    acfl_max_loc = max(acfl_max_loc, cell_crit(j, k, l, 6))
+                    Rc_min_loc = min(Rc_min_loc, cell_crit(j, k, l, 7))
                 end do
             end do
         end do
@@ -2082,12 +2107,23 @@ contains
 
     end subroutine s_initialize_data_output_module
 
+    !> Allocate cell_crit on first use
+    impure subroutine s_reserve_cell_crit
+
+        if (allocated(cell_crit)) return
+        @:ALLOCATE(cell_crit(0:m,0:n,0:p,1:7))
+
+    end subroutine s_reserve_cell_crit
+
     !> Module deallocation and/or disassociation procedures
     impure subroutine s_finalize_data_output_module
 
         integer :: i
 
         if (bubbles_lagrange .or. particles_lagrange) call s_close_lag_output()
+        if (allocated(cell_crit)) then
+            @:DEALLOCATE(cell_crit)
+        end if
 
         if (down_sample) then
             do i = 1, sys_size
