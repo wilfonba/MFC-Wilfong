@@ -41,6 +41,10 @@ module m_ibm_fine
     !> Fine-block ghost-point capacity (= buffered fine-block cell count), set by s_ibm_alloc_fine; 0 when AMR-IB is inactive.
     integer(kind=8) :: fine_gps_cap = 0_8
 
+    !> Diagnostic high-water marks: the longest ghost-point list held in ghost_points, and gp_park entries in use; the coarse count
+    !! at setup and the largest one over ranks, to compare with the capacities sized from them.
+    integer(kind=8) :: gps_hw = 0_8, park_hw = 0_8, gps_setup = 0_8, gps_setup_max = 0_8
+
     !> Bounds of ib_markers, enclosing both coarse and fine blocks so it never needs reallocating. Set by s_ibm_alloc_fine.
     integer :: mkr_lo(3) = 0, mkr_hi(3) = 0
 end module m_ibm_fine
@@ -313,8 +317,9 @@ contains
 
         integer                        :: i, j, k, gid, gbl_id
         integer(kind=8)                :: n_need
-        real(wp)                       :: t_stage  !< initial time for prescribed kinematics and analytic velocities
+        real(wp)                       :: t_stage       !< initial time for prescribed kinematics and analytic velocities
         real(wp)                       :: max_num_gps_rank
+        real(wp)                       :: gps_rank_max  !< largest per-rank coarse ghost-point count (AMR-IB pool)
         integer(kind=8)                :: max_num_gps, fine_gps_est, total_gps, n_pool
         integer(kind=8)                :: n_lumped
         type(ghost_point), allocatable :: tmp_park(:)
@@ -407,7 +412,18 @@ contains
         ! the swap/rebuild sites are the backstop.
         if (allocated(ib_fine)) then
             call s_mpi_allreduce_integer_sum(int(num_gps, 8), total_gps)
-            fine_gps_est = min(fine_gps_cap, 4_8*total_gps*int(amr_ref_ratio, 8)**(amr_max_level*(num_dims - 1)) + 4096_8)
+            call s_mpi_allreduce_max(real(num_gps, wp), gps_rank_max)
+            gps_setup = int(num_gps, 8); gps_setup_max = int(gps_rank_max, 8)
+            if (amr_weighted_decomp) then
+                ! one tile per rank, whose marker region reaches only buff_size fine cells past the rank: its fine list is about
+                ! the rank's own coarse count times the surface ratio. Every rank takes the busiest rank's, x2 margin (x4 moving,
+                ! for bodies drifting between ranks), not the global total (x64 of every body's: 10-12 GiB per rank)
+                fine_gps_est = 2_8*int(gps_rank_max, 8)*int(amr_ref_ratio, 8)**(amr_max_level*(num_dims - 1)) + 4096_8
+                if (moving_immersed_boundary_flag) fine_gps_est = 2_8*fine_gps_est
+                fine_gps_est = min(fine_gps_cap, fine_gps_est)
+            else
+                fine_gps_est = min(fine_gps_cap, 4_8*total_gps*int(amr_ref_ratio, 8)**(amr_max_level*(num_dims - 1)) + 4096_8)
+            end if
             max_num_gps = max(max_num_gps, fine_gps_est)
         end if
 
@@ -457,7 +473,20 @@ contains
             park_coarse = max_num_gps
             n_pool = 8_8*total_gps*int(amr_ref_ratio, 8)**(amr_max_level*(num_dims - 1)) + 4096_8
             if (moving_immersed_boundary_flag) n_pool = 4_8*n_pool
-            n_pool = park_coarse + min(int(ib_coarse_slot - 1, 8)*fine_gps_cap, n_pool)
+            ! amr_weighted_decomp: one tile per rank parks one fine list, so size it from the largest per-rank coarse count (the
+            ! surface estimate x8 as above, x4 moving), capped at two lists of fine_gps_cap, instead of all bodies' count: that
+            ! sized every rank's pool for every body (28.6 GiB per rank with 2032 bodies; 2 x fine_gps_cap alone, a volume bound,
+            ! still 16 GiB on the busiest rank)
+            if (amr_weighted_decomp) then
+                ! the rank's fine lists: block buffers overlap, so they hold about 1.3x the one-tile estimate (fine_gps_est above,
+                ! margin included); x2, and moving x4, for the 2x segment headroom and a segment outgrown and dropped until the
+                ! next reset
+                n_pool = 2_8*fine_gps_est
+                if (moving_immersed_boundary_flag) n_pool = 2_8*n_pool
+                n_pool = park_coarse + min(2_8*fine_gps_cap, n_pool)
+            else
+                n_pool = park_coarse + min(int(ib_coarse_slot - 1, 8)*fine_gps_cap, n_pool)
+            end if
             park_top = park_coarse
             allocate (tmp_park(1:n_pool))
             call move_alloc(tmp_park, gp_park)
@@ -4109,6 +4138,7 @@ contains
         call nvtxStartRange("COMPUTE-GHOST-POINTS")
         ! recalculate the ghost point locations and coefficients
         call s_find_num_ghost_points(num_gps)
+        gps_hw = max(gps_hw, int(num_gps, 8))
         ! the ghost_points capacity (a setup-time heuristic) can be outgrown when the surface's discrete cell count increases; the
         ! fill below has no bound check. size(ghost_points) is the active array's capacity (the fine slot's when swapped in).
         @:PROHIBIT(num_gps > size(ghost_points), &
@@ -5661,6 +5691,16 @@ contains
         if (.not. allocated(ib_fine)) return
         call s_mem_note(MEM_IB, storage_size(gp_park, kind=8)/8_8*size(gp_park, kind=8))
         if (allocated(mk_park)) call s_mem_note(MEM_IBMK, storage_size(mk_park, kind=8)/8_8*size(mk_park, kind=8))
+        block
+            integer           :: u
+            character(len=64) :: fn
+            write (fn, '(A,I0,A)') 'D/ibhw_', proc_rank, '.txt'
+            open (newunit=u, file=trim(fn), status='replace')
+            write (u, '(A)') 'gps_setup gps_setup_max ghost_points_cap gps_hw park_cap park_hw park_coarse fine_gps_cap'
+            write (u, '(8(I0,1X))') gps_setup, gps_setup_max, size(ghost_points, kind=8), gps_hw, size(gp_park, kind=8), park_hw, &
+                   & park_coarse, fine_gps_cap
+            close (u)
+        end block
 
     end subroutine s_ibm_note_fine_memory
 
@@ -5842,6 +5882,7 @@ contains
         ib_fine(islot)%off = park_top
         ib_fine(islot)%cap = merge(min(2_8*int(n_f, 8) + 64_8, park_coarse), int(n_f, 8), moving_immersed_boundary_flag)
         park_top = park_top + ib_fine(islot)%cap
+        park_hw = max(park_hw, park_top)
         @:PROHIBIT(park_top > size(gp_park, kind=8), &
                    & "AMR fine IB: the fine blocks hold more ghost points than gp_park was sized for (see s_ibm_setup)")
 
@@ -5885,6 +5926,7 @@ contains
         $:GPU_UPDATE(host='[ib_markers%sf]')
 
         call s_find_num_ghost_points(num_gps)
+        gps_hw = max(gps_hw, int(num_gps, 8))
         $:GPU_UPDATE(device='[num_gps]')
         ! ghost_points is allocated once in s_ibm_setup (sized to the fine cell-count cap) and filled in place; never reallocated
         @:PROHIBIT(int(num_gps, 8) > size(ghost_points, kind=8), &

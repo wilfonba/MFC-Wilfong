@@ -20,7 +20,7 @@ module m_amr
     use m_global_parameters
     use m_amr_cyl
     use m_mpi_proxy, only: s_mpi_abort
-    use m_mpi_common, only: s_mpi_allreduce_integer_min, s_mpi_allreduce_integer_max
+    use m_mpi_common, only: s_mpi_allreduce_integer_min, s_mpi_allreduce_integer_max, s_prohibit_abort
     use m_ibm, only: s_ibm_alloc_fine
     use m_phase_timing, only: s_mem_note, s_mem_note_fields, MEM_STORE, MEM_SCRATCH, MEM_PATCH
     use m_amr_state
