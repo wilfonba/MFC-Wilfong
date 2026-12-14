@@ -16,7 +16,7 @@ module m_amr_restart
     use m_global_parameters
     use m_constants, only: amr_restart_blk_hdr_ints, amr_restart_blk_own_ints
     use m_mpi_proxy, only: s_mpi_abort
-    use m_mpi_common, only: s_mpi_allreduce_integer_min, s_mpi_allreduce_vectors_sum
+    use m_mpi_common, only: s_mpi_allreduce_integer_min, s_mpi_allreduce_vectors_sum, s_mpi_allreduce_integer_sum
     use m_amr_restart_io
     use m_data_output, only: s_create_D_dir
     use m_amr_state, only: max_f
@@ -29,7 +29,7 @@ module m_amr_restart
     implicit none
 
     private
-    public :: s_write_amr_restart, s_read_amr_restart
+    public :: s_write_amr_restart, s_read_amr_restart, s_amr_reblock_restart
 
 contains
 
@@ -233,6 +233,7 @@ contains
             ts = t_step_start
         end if
         if (ts == 0) return  ! fresh start: the fine level is prolonged from the pre_process ICs
+        if (amr_reblock) return  ! the case file's block is prolonged from coarse, then s_amr_reblock_restart overlays the save
 
         file_loc = f_amr_restart_path(ts)
         inquire (FILE=trim(file_loc), EXIST=file_exist)
@@ -403,6 +404,80 @@ contains
 #endif
 
     end subroutine s_amr_restart_read_parallel
+
+    !> amr_reblock: restart onto the case file's static block, which may have moved or grown since the save. The caller has built
+    !! the block's tiles as on a fresh start and prolonged them from the restored coarse level; here each owned tile takes the saved
+    !! fine state wherever a saved block overlaps it, read straight from the file (the saved blocks are never installed, so their
+    !! extents and owners need not fit this run's decomposition). Level 1 only; parallel_io only. Collective.
+    impure subroutine s_amr_reblock_restart()
+
+#ifdef MFC_MPI
+        character(LEN=path_len + 3*name_len) :: file_loc
+        integer                              :: ts, ghdr(amr_restart_ghdr_ints), nblk, ifile, ierr, k, kb, i, fi, fj, fk, cnt
+        integer                              :: olo(3), ohi(3), nlo(3), nhi(3), lo(3), hi(3), oe(3), a(3), b(3), sh(3), act(3)
+        integer(kind=8)                      :: novl, novl_glb
+        type(t_amr_restart_catalog)          :: cat
+        integer, dimension(MPI_STATUS_SIZE)  :: status
+        integer(kind=MPI_OFFSET_KIND)        :: fsz
+        real(stp), allocatable               :: buf(:)
+
+        if (.not. parallel_io) call s_mpi_abort('amr_reblock requires parallel_io = T')
+        ts = merge(n_start, t_step_start, cfl_dt)
+        file_loc = f_amr_restart_path(ts)
+        call MPI_FILE_OPEN(MPI_COMM_WORLD, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
+        if (ierr /= MPI_SUCCESS) call s_mpi_abort('amr_reblock: MPI_FILE_OPEN failed for ' // trim(file_loc))
+        call MPI_FILE_GET_SIZE(ifile, fsz, ierr)
+        call MPI_FILE_READ_AT_ALL(ifile, int(0, MPI_OFFSET_KIND), ghdr, amr_restart_ghdr_ints, MPI_INTEGER, status, ierr)
+        call s_amr_restart_check_header(ghdr, amr_nst, 'amr_reblock', nblk, amr_ref_ratio, amr_max_level)
+        call s_amr_restart_read_catalog(ifile, nblk, amr_nst, cat)
+        if (cat%end_disp /= fsz) call s_mpi_abort('amr_reblock: file size does not match the expected layout ' &
+            & // '(truncated or corrupt amr restart file)')
+        if (any(cat%lvl(1:nblk) /= 1)) call s_mpi_abort('amr_reblock: the saved fine level has blocks above level 1')
+        act = 0; act(1) = 1
+        if (n_glb > 0) act(2) = 1
+        if (p_glb > 0) act(3) = 1
+        novl = 0
+        do k = 1, amr_num_blocks
+            if (.not. amr_owns_all(k)) cycle
+            nlo = amr_region_lo_all(:,k); nhi = amr_region_hi_all(:,k)
+            ! the prolonged state is device-current: overlay on the host, then push back
+            $:GPU_UPDATE(host='[amr_cons_st(:, :, :, :, amr_loc_of(k))]')
+            do kb = 1, nblk
+                olo = cat%reg(1:3,kb); ohi = cat%reg(4:6,kb)
+                lo = max(nlo, olo); hi = min(nhi, ohi)
+                if (any(act == 1 .and. lo > hi)) cycle
+                ! saved block kb: fine extents oe (0-based), data ordered fi fastest, then fj, fk, variable
+                oe = act*(amr_ref_ratio*(ohi - olo + 1) - 1)
+                cnt = amr_nst*product(oe + 1)
+                allocate (buf(cnt))
+                call MPI_FILE_READ_AT(ifile, cat%data_disp(kb), buf, cnt*mpi_io_type, mpi_io_p, status, ierr)
+                if (ierr /= MPI_SUCCESS) call s_mpi_abort('amr_reblock: data read failed for ' // trim(file_loc))
+                ! overlap in saved-block fine indices [a, b]; the tile's fine index is that + sh
+                a = act*amr_ref_ratio*(lo - olo); b = act*(amr_ref_ratio*(hi - olo + 1) - 1)
+                sh = act*amr_ref_ratio*(olo - nlo)
+                do i = 1, amr_nst
+                    do fk = a(3), b(3)
+                        do fj = a(2), b(2)
+                            do fi = a(1), b(1)
+                                amr_cons_st(fi + sh(1), fj + sh(2), fk + sh(3), i, &
+                                            & amr_loc_of(k)) = buf(1 + fi + (oe(1) + 1)*(fj + (oe(2) + 1)*(fk + (oe(3) + 1)*(i &
+                                            & - 1))))
+                            end do
+                        end do
+                    end do
+                end do
+                novl = novl + int(product(b - a + 1), 8)
+                deallocate (buf)
+            end do
+            $:GPU_UPDATE(device='[amr_cons_st(:, :, :, :, amr_loc_of(k))]')
+        end do
+        call MPI_FILE_CLOSE(ifile, ierr)
+        call s_mpi_allreduce_integer_sum(novl, novl_glb)
+        if (proc_rank == 0) print '(A,I0,A,I0,A,I0,A)', ' amr_reblock: ', amr_num_blocks, ' tiles of the case file''s block; ', &
+            & novl_glb, ' fine cells from the ', nblk, ' saved blocks, the rest prolonged from the coarse level'
+#endif
+
+    end subroutine s_amr_reblock_restart
 
     !> The file's block count must fit this run's metadata.
     impure subroutine s_amr_restart_check_blocks(nblk)

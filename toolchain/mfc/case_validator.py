@@ -2522,6 +2522,11 @@ class CaseValidator:
             self.prohibit(self.get("cyl_coord", "F") == "T", "amr_weighted_decomp does not support cylindrical coordinates")
             self.prohibit(self.get("fft_wrt", "F") == "T", "amr_weighted_decomp does not support fft_wrt")
             self.prohibit((self.get("amr_max_level") or 1) > 1, "amr_weighted_decomp supports one refined level (amr_max_level = 1)")
+        # PHYSICS_DOCS: amr_reblock moves a static block between restarts (a regrid at start-up onto the case file's block)
+        if self.get("amr_reblock", "F") == "T":
+            self.prohibit(not amr, "amr_reblock requires amr = T")
+            self.prohibit((amr_regrid_int or 0) != 0, "amr_reblock requires static blocks (amr_regrid_int = 0)")
+            self.prohibit((self.get("amr_max_level") or 1) > 1, "amr_reblock supports one refined level (amr_max_level = 1)")
 
         if not amr:
             return

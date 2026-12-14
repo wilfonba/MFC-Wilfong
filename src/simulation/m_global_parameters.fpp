@@ -743,6 +743,7 @@ contains
         amr_tag_species = 1
         amr_place_owner = .false.
         amr_weighted_decomp = .false.
+        amr_reblock = .false.
         amr_buf = 3
         amr_snap = 0
         amr_device_pack = .false.

@@ -762,6 +762,7 @@ def _load():
     _r("amr_tag_species", INT)
     _r("amr_place_owner", LOG)
     _r("amr_weighted_decomp", LOG)
+    _r("amr_reblock", LOG)
     _r("amr_buf", INT)
     _r("amr_snap", INT)
     _r("amr_device_pack", LOG)
@@ -1627,6 +1628,7 @@ _nv(
     "amr_tag_var",
     "amr_tag_species",
     "amr_place_owner",
+    "amr_reblock",
     "amr_buf",
     "amr_snap",
     "amr_device_pack",

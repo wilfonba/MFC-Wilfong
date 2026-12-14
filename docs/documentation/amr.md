@@ -195,6 +195,7 @@ Full descriptions: @ref case.
 | `amr_prolong` | 1 | 1: limited linear, 2: quartic |
 | `amr_place_owner` | F | Owner-aware block placement |
 | `amr_weighted_decomp` | F | Cost-weighted rank cut planes for a static block, one tile per rank |
+| `amr_reblock` | F | On restart, move the saved fine level onto the case file's static block (moved or resized since the save) |
 | `amr_snap` | 0 | Regrid hysteresis, coarse cells (<= `amr_buf - 2`; one refined level only under regrid) |
 | `amr_device_pack` | F | Fused device pack/unpack of the coarse-patch exchange |
 

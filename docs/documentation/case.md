@@ -1048,6 +1048,7 @@ Block-structured AMR places refined blocks over the base grid and rebuilds them 
 | `amr_prolong`           | Integer | Prolongation: 1 limited linear, 2 quartic with a positivity fallback (default 1) |
 | `amr_place_owner`       | Logical | Place each block on the rank owning most of its coarse cells (default F) |
 | `amr_weighted_decomp`   | Logical | Weight the rank cut planes by a static block's fine cells; one tile per rank (default F) |
+| `amr_reblock`           | Logical | On restart, rebuild the saved fine level on the case file's static block: saved fine state in the overlap, prolonged from the coarse level elsewhere (default F) |
 | `amr_snap`              | Integer | Regrid hysteresis in coarse cells, <= `amr_buf - 2`; under regrid only with `amr_max_level = 1` (default 0; set by the toolchain then) |
 | `amr_device_pack`       | Logical | Fused device pack/unpack of the coarse-patch exchange (default F; set by the toolchain for every AMR case) |
 

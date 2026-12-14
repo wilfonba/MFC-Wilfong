@@ -60,7 +60,7 @@ module m_start_up
     use m_amr_regrid, only: s_amr_regrid
     use m_amr_state, only: amr_q0, s_amr_bind_coarse
     use m_amr_stage, only: s_amr_relax_fine, s_amr_apply_ic_patches, s_amr_acoustic_rows, s_amr_lag_init, s_amr_lag_refresh
-    use m_amr_restart, only: s_write_amr_restart, s_read_amr_restart
+    use m_amr_restart, only: s_write_amr_restart, s_read_amr_restart, s_amr_reblock_restart
     use m_amr_registers, only: s_initialize_amr_registers, s_finalize_amr_registers
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, recon_type_weno, &
         & recon_type_muscl, ib_state_nfields, coupling_four_way
@@ -1002,6 +1002,11 @@ contains
         ! restarts restore the saved fine state; otherwise prolong from coarse
         call s_read_amr_restart(amr_restored)
         if (amr .and. .not. amr_restored) call s_populate_amr_fine(amr_q0)
+        ! amr_reblock: the case file's block, prolonged above, takes the saved fine state where the saved blocks overlap it
+        if (amr .and. amr_reblock .and. merge(n_start, t_step_start, cfl_dt) > 0) then
+            call s_amr_reblock_restart()
+            amr_restored = .true.
+        end if
         amr_fresh_start = amr .and. .not. amr_restored
 
         if (model_eqns == model_eqns_6eq) call s_initialize_internal_energy_equations(q_cons_ts(1)%vf)
