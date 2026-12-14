@@ -12,8 +12,10 @@ module m_amr_ghost
 
     use m_derived_types
     use m_global_parameters
+    use m_amr_cyl, only: amr_cyl, amr_cyl3
     use m_mpi_proxy, only: s_mpi_abort  ! @:ASSERT expands to it
     use m_amr_state
+    use m_amr_registers, only: f_amr_cyl_child_xi, s_amr_cyl_parent_frame
 
     implicit none
 
@@ -42,7 +44,7 @@ contains
     end subroutine s_amr_build_ghost_slabs
 
     !> Append slab [lo, hi] to amr_slab_tab (rows: 1:3 lo, 4:6 hi, 7 flat offset, 8 cells, 9 store column, 10:12 coarse origin,
-    !! 13:15 patch frame).
+    !! 13:15 patch frame, 16:17 the axisymmetric parent frame of s_amr_cyl_parent_frame, level 0 unless set by the caller).
     impure subroutine s_amr_slab_add(lo, hi, loc, ilo, coff)
 
         integer, intent(in)  :: lo(3), hi(3), loc, ilo(3), coff(3)
@@ -51,12 +53,12 @@ contains
         if (amr_slab_n == size(amr_slab_tab, 2)) then
             tmp = amr_slab_tab(:,1:amr_slab_n)
             @:DEALLOCATE(amr_slab_tab)
-            @:ALLOCATE(amr_slab_tab(1:15, 1:2*amr_slab_n))
+            @:ALLOCATE(amr_slab_tab(1:17, 1:2*amr_slab_n))
             amr_slab_tab(:,1:amr_slab_n) = tmp
         end if
         amr_slab_n = amr_slab_n + 1
         associate (row => amr_slab_tab(:,amr_slab_n))
-            row(1:3) = lo; row(4:6) = hi; row(9) = loc; row(10:12) = ilo; row(13:15) = coff
+            row(1:3) = lo; row(4:6) = hi; row(9) = loc; row(10:12) = ilo; row(13:15) = coff; row(16) = 0; row(17) = 1
             row(7) = 0
             if (amr_slab_n > 1) row(7) = amr_slab_tab(7, amr_slab_n - 1) + amr_slab_tab(8, amr_slab_n - 1)
             row(8) = product(hi - lo + 1)
@@ -88,6 +90,8 @@ contains
         call s_amr_build_ghost_slabs(ns, sb, se)
         do j = 1, ns
             call s_amr_slab_add(sb(:,j), se(:,j), loc, amr_isect_lo, amr_cpat_off - [0, 0, pz])
+            if (amr_cyl) call s_amr_cyl_parent_frame(amr_cur, f_amr_parent_block(amr_cur), amr_slab_tab(16, amr_slab_n), &
+                & amr_slab_tab(17, amr_slab_n))
         end do
 
     end subroutine s_amr_queue_ghost_slabs
@@ -113,22 +117,27 @@ contains
         integer                                            :: rr, lo1, lo2, lo3, advb, adve
         integer                                            :: s, nsl, lo, hi, md, g, r, n1, n2, stot
         integer                                            :: ky, kz, wy, wz, iq
-        logical                                            :: d2, d3, multi, quart, lin, shx, shy, shz
+        logical                                            :: d2, d3, multi, quart, lin, shx, shy, shz, cyl
         real(wp)                                           :: u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz
         real(wp)                                           :: av, asum
         real(wp)                                           :: q5(-2:2), pl(-2:2), ln(-2:2)  !< staged x, y, z
+        integer                                            :: ivr, ivt  !< 3D cylindrical: the (r, theta) momentum pair
+        real(wp)                                           :: dthc, cr, ct, br, bt, sl
+        logical                                            :: rot
 
         ! patch-local coarse index = row coarse origin (global) + f/rr - patch frame; fine indices are block-local
 
         d2 = n_glb > 0; d3 = p_glb > 0
         rr = amr_ref_ratio
-        quart = amr_prolong == 2; wy = merge(2, 0, d2); wz = merge(2, 0, d3)
+        quart = amr_prolong == 2; wy = merge(2, 0, d2); wz = merge(2, 0, d3); cyl = amr_cyl
         multi = num_fluids > 1 .and. (.not. bubbles_lagrange)  ! EL alphas sum to beta, not 1: no sum-to-one closure
         advb = eqn_idx%adv%beg; adve = eqn_idx%adv%end
+        rot = amr_cyl3; ivr = eqn_idx%mom%beg + 1; ivt = eqn_idx%mom%end
         stot = f_amr_slab_push(nsl)
         if (stot == 0) return  ! no level-1 block on this rank: the store may be unallocated
         $:GPU_PARALLEL_LOOP(private='[s, lo, hi, md, r, n1, n2, fi, fj, fk, i, ci, cj, ck, xix, xiy, xiz, u0, xm, xp, ym, yp, zm, &
-                            & zp, ky, kz, q5, pl, ln, ox, oy, oz, lo1, lo2, lo3, loc, lin, av, asum, shx, shy, shz, iq]')
+                            & zp, ky, kz, q5, pl, ln, ox, oy, oz, lo1, lo2, lo3, loc, lin, av, asum, shx, shy, shz, iq, dthc, cr, &
+                            & ct, br, bt, sl]')
         do g = 0, stot - 1
             lo = 1; hi = nsl
             do while (lo < hi)
@@ -153,10 +162,15 @@ contains
             if (d2) then
                 cj = lo2 + floor(real(fj, wp)/real(rr, wp)) - oy
                 xiy = (real(modulo(fj, rr), wp) - real(rr - 1, wp)*0.5_wp)/real(rr, wp)
+                ! axisymmetric children: offsets from the parent's volume centroid
+                if (amr_cyl) xiy = f_amr_cyl_child_xi(amr_slab_tab(16, s) + lo2 + floor(real(fj, wp)/real(rr, wp)), modulo(fj, &
+                    & rr), rr, amr_slab_tab(17, s))
             end if
             ci = lo1 + floor(real(fi, wp)/real(rr, wp)) - ox
             xix = (real(modulo(fi, rr), wp) - real(rr - 1, wp)*0.5_wp)/real(rr, wp)
             lin = .not. quart
+            dthc = 0._wp
+            if (rot) dthc = 2._wp*pi/real((p_glb + 1)*amr_slab_tab(17, s), wp)
             if (quart) then
                 $:GPU_LOOP(parallelism='[seq]')
                 do i = 1, amr_nst
@@ -169,12 +183,41 @@ contains
                             pl(ky) = f_amr_quartic_child(q5, xix)
                         end do
                         ln(kz) = pl(0)
-                        if (d2) ln(kz) = f_amr_quartic_child(pl, xiy)
+                        if (d2 .and. .not. cyl) ln(kz) = f_amr_quartic_child(pl, xiy)
+                        if (d2 .and. cyl) ln(kz) = f_amr_cyl_quartic_child(pl, amr_slab_tab(16, s) + lo2 + floor(real(fj, &
+                            & wp)/real(rr, wp)), modulo(fj, rr), rr, amr_slab_tab(17, s))
                     end do
                     u0 = ln(0)
                     if (d3) u0 = f_amr_quartic_child(ln, xiz)
                     amr_cons_st(fi, fj, fk, i, loc) = u0
                 end do
+                if (rot) then
+                    ! 3D cylindrical: the momentum pair is a vector. Along the theta line through the parent, the interpolation of
+                    ! each component (br, bt) is replaced by that of the mapped pair (f_amr_cyl3_turn), mapped to the child's basis.
+                    ! The mapped pair of an axisymmetric pair and of a uniform vector is a constant plus tan(k dthc/2) times a
+                    ! constant: that part (slope sl) is taken out, evaluated at the child as tan(xiz dthc/2), and the rest is
+                    ! interpolated.
+                    do iq = 1, 2
+                        do kz = -2, 2
+                            ln(kz) = f_amr_cyl3_turn(real(q_coarse(ivr)%sf(ci, cj, ck + kz), wp), real(q_coarse(ivt)%sf(ci, cj, &
+                               & ck + kz), wp), real(kz, wp)*dthc, iq == 2)
+                        end do
+                        sl = (ln(1) - ln(-1))/(2._wp*tan(0.5_wp*dthc))
+                        do kz = -2, 2
+                            ln(kz) = ln(kz) - tan(0.5_wp*real(kz, wp)*dthc)*sl
+                        end do
+                        if (iq == 1) cr = f_amr_quartic_child(ln, xiz) + tan(0.5_wp*xiz*dthc)*sl
+                        if (iq == 2) ct = f_amr_quartic_child(ln, xiz) + tan(0.5_wp*xiz*dthc)*sl
+                    end do
+                    do kz = -2, 2
+                        q5(kz) = real(q_coarse(ivr)%sf(ci, cj, ck + kz), wp); pl(kz) = real(q_coarse(ivt)%sf(ci, cj, ck + kz), wp)
+                    end do
+                    br = f_amr_quartic_child(q5, xiz); bt = f_amr_quartic_child(pl, xiz)
+                    amr_cons_st(fi, fj, fk, ivr, loc) = real(amr_cons_st(fi, fj, fk, ivr, loc), wp) + f_amr_cyl3_unturn(cr, ct, &
+                                & xiz*dthc, .false.) - br
+                    amr_cons_st(fi, fj, fk, ivt, loc) = real(amr_cons_st(fi, fj, fk, ivt, loc), wp) + f_amr_cyl3_unturn(cr, ct, &
+                                & xiz*dthc, .true.) - bt
+                end if
                 lin = .not. f_amr_cons_ok(fi, fj, fk, loc)  ! inadmissible quartic cell: limited linear instead
             end if
             if (lin) then
@@ -193,9 +236,27 @@ contains
                     end if
                     amr_cons_st(fi, fj, fk, i, loc) = f_amr_lin(u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz)
                 end do
+                if (rot) then
+                    ! 3D cylindrical: the momentum pair is a vector (f_amr_cyl3_lin_fix)
+                    cr = f_amr_cyl3_lin_fix(real(q_coarse(ivr)%sf(ci, cj, ck - 1), wp), real(q_coarse(ivr)%sf(ci, cj, ck), wp), &
+                                            & real(q_coarse(ivr)%sf(ci, cj, ck + 1), wp), real(q_coarse(ivt)%sf(ci, cj, ck - 1), &
+                                            & wp), real(q_coarse(ivt)%sf(ci, cj, ck), wp), real(q_coarse(ivt)%sf(ci, cj, ck + 1), &
+                                            & wp), xiz, dthc, .false.)
+                    ct = f_amr_cyl3_lin_fix(real(q_coarse(ivr)%sf(ci, cj, ck - 1), wp), real(q_coarse(ivr)%sf(ci, cj, ck), wp), &
+                                            & real(q_coarse(ivr)%sf(ci, cj, ck + 1), wp), real(q_coarse(ivt)%sf(ci, cj, ck - 1), &
+                                            & wp), real(q_coarse(ivt)%sf(ci, cj, ck), wp), real(q_coarse(ivt)%sf(ci, cj, ck + 1), &
+                                            & wp), xiz, dthc, .true.)
+                    amr_cons_st(fi, fj, fk, ivr, loc) = real(amr_cons_st(fi, fj, fk, ivr, loc), wp) + cr
+                    amr_cons_st(fi, fj, fk, ivt, loc) = real(amr_cons_st(fi, fj, fk, ivt, loc), wp) + ct
+                end if
             end if
             if (multi) then
-                ! volume fractions: shared limiter switch over all fluids, interpolate + clamp advb..adve-1, alpha_n = 1 - sum
+                ! volume fractions: shared limiter switch over all fluids, so the fluids' linear fills sum to the fill of the
+                ! parents' sum. Fluids advb..adve-1 are clamped to [0, 1] and the last takes its own fill plus what the clamps
+                ! removed: the ghost keeps the parents' sum. With alpha_n = 1 - sum instead, a coarse sum off 1 is hidden from the
+                ! fine side, the reflux then sets the fine interface fractions (summing to 1) on the outside coarse cell, and its
+                ! transport term
+                ! -u d(sum)/dr grows the departure where the flow enters the block (3D cylindrical droplet, dump 3708).
                 shx = .true.; shy = d2; shz = d3
                 $:GPU_LOOP(parallelism='[seq]')
                 do i = advb, adve
@@ -213,7 +274,7 @@ contains
                 end do
                 asum = 0._wp
                 $:GPU_LOOP(parallelism='[seq]')
-                do i = advb, adve - 1
+                do i = advb, adve
                     u0 = real(q_coarse(i)%sf(ci, cj, ck), wp)
                     xm = u0; xp = u0
                     if (shx) then
@@ -227,11 +288,14 @@ contains
                     if (shz) then
                         zm = real(q_coarse(i)%sf(ci, cj, ck - 1), wp); zp = real(q_coarse(i)%sf(ci, cj, ck + 1), wp)
                     end if
-                    av = min(max(f_amr_lin(u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz), 0._wp), 1._wp)
-                    amr_cons_st(fi, fj, fk, i, loc) = av
-                    asum = asum + av
+                    av = f_amr_lin(u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz)
+                    if (i < adve) then
+                        amr_cons_st(fi, fj, fk, i, loc) = min(max(av, 0._wp), 1._wp)
+                        asum = asum + av - real(amr_cons_st(fi, fj, fk, i, loc), wp)
+                    else
+                        amr_cons_st(fi, fj, fk, adve, loc) = av + asum
+                    end if
                 end do
-                amr_cons_st(fi, fj, fk, adve, loc) = 1._wp - asum
             end if
         end do
         $:END_GPU_PARALLEL_LOOP()

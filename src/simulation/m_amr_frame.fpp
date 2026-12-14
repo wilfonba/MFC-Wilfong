@@ -12,10 +12,13 @@ module m_amr_frame
 
     use m_derived_types  ! scalar_field, t_box, int_bounds_info
     use m_global_parameters
+    use m_amr_cyl
     use m_mpi_proxy, only: s_mpi_abort  ! @:ASSERT expands to it
     use m_hypoelastic, only: s_hypoelastic_update_fd_coeffs
+    use m_weno, only: s_weno_fine_weights, s_weno_update_coefficients_y, s_weno_frame_null_weights
     use m_igr, only: jac, jac_old
     use m_amr_state
+    use m_boundary_primitives, only: amr_dfr_lo, amr_dfr_rl
     use m_amr_distribution
     use m_amr_store
     use m_amr_exchange
@@ -62,6 +65,8 @@ contains
         if (amr_swap_depth == 1) then
             sw_m = m; sw_n = n; sw_p = p
             sw_idwint = idwint; sw_idwbuff = idwbuff
+            sw_bc = reshape([bc_x%beg, bc_y%beg, bc_z%beg, bc_x%end, bc_y%end, bc_z%end], [3, 2])
+            if (null_weights) call s_weno_fine_weights(.true.)
         end if
         m = amr_slots(amr_cur)%m; n = amr_slots(amr_cur)%n; p = amr_slots(amr_cur)%p
         idwint%beg = 0; idwint%end = [m, n, p]
@@ -103,11 +108,79 @@ contains
         call s_amr_sync_grid_state_to_device()
         ! hypoelastic FD coefficients depend on grid spacing: recompute them for the fine grid
         if (hypoelasticity) call s_hypoelastic_update_fd_coeffs()
+        call s_amr_domain_frame()
+        if (null_weights) call s_weno_frame_null_weights(.true.)
+        if (amr_cyl) call s_amr_cyl_frame()
         ! IGR: save the coarse sigma and seed the fine solve with its parent values (best initial guess, and the frozen Dirichlet
         ! ghost data for the block-local Jacobi solve)
         if (igr) call s_amr_igr_swap_sigma()
 
     end subroutine s_amr_swap_to_fine
+
+    !> The current block's own face codes, installed in bc_x..bc_z for the fine advance: a face resting on a domain face it may
+    !! touch (amr_dom_bc) reads as that face's code, so the solver applies the boundary there from the block's own cells, and every
+    !! other face reads as an interior face (this rank), whose ghosts come from the coarse fill. The axisymmetric axis is the
+    !! block's low y face on the axis (s_amr_cyl_frame); the 3D cylindrical azimuth keeps its periodic codes (a block spans it
+    !! whole). amr_frame_bc holds the negative codes, 0 elsewhere. A block on a domain face advances alone (s_amr_form_batch).
+    impure subroutine s_amr_domain_frame()
+
+        integer :: d, s, nglb(3), code(3, 2)
+        logical :: on
+
+        amr_frame_bc = 0
+        code = sw_bc
+        nglb = [m_glb, n_glb, p_glb]
+        do d = 1, num_dims
+            if (amr_cyl3 .and. d == 3) then
+                code(d,:) = BC_PERIODIC
+                cycle
+            end if
+            do s = 1, 2
+                code(d, s) = proc_rank
+                if (amr_bat_n > 1) cycle
+                if (s == 1) then
+                    on = amr_region_lo_all(d, amr_cur) == 0
+                else
+                    on = amr_region_hi_all(d, amr_cur) == nglb(d)
+                end if
+                if (amr_cyl .and. d == 2 .and. s == 1) then
+                    if (on .and. amr_axis_bc /= 0) code(d, s) = amr_axis_bc
+                else if (on .and. amr_dom_bc(d, s) /= 0) then
+                    code(d, s) = amr_dom_bc(d, s)
+                end if
+                if (code(d, s) < 0) amr_frame_bc(d, s) = code(d, s)
+            end do
+        end do
+        call s_amr_set_face_codes(code)
+        ! a Dirichlet face reads its level-0 boundary data under each fine cell (s_dirichlet_amr)
+        if (any(amr_frame_bc == BC_DIRICHLET)) then
+            amr_dfr_rl = amr_ref_ratio**amr_block_level(amr_cur)
+            amr_dfr_lo = amr_dfr_rl*amr_region_lo_all(:,amr_cur)
+            $:GPU_UPDATE(device='[amr_dfr_lo, amr_dfr_rl]')
+        end if
+
+    end subroutine s_amr_domain_frame
+
+    !> Install face codes in bc_x..bc_z (host and device).
+    impure subroutine s_amr_set_face_codes(code)
+
+        integer, intent(in) :: code(3, 2)
+
+        bc_x%beg = code(1, 1); bc_y%beg = code(2, 1); bc_z%beg = code(3, 1)
+        bc_x%end = code(1, 2); bc_y%end = code(2, 2); bc_z%end = code(3, 2)
+        $:GPU_UPDATE(device='[bc_x, bc_y, bc_z]')
+
+    end subroutine s_amr_set_face_codes
+
+    !> Axisymmetric frame: the radial WENO weights follow the block's non-uniform cells (a half-width axis cell split amr_ref_ratio
+    !! ways). bc_y%beg (the axis code on a block resting on the axis, an interior face elsewhere) is set by s_amr_domain_frame, so
+    !! the solver's axis rows act exactly on the blocks that hold the axis.
+    impure subroutine s_amr_cyl_frame()
+
+        amr_cyl_rl = amr_ref_ratio**amr_block_level(amr_cur); amr_cyl_j0 = amr_cyl_rl*amr_region_lo_all(2, amr_cur)
+        call s_weno_update_coefficients_y()
+
+    end subroutine s_amr_cyl_frame
 
     !> Extend one axis of the installed fine grid into the ghost shell with the same parent-cell bisection the interior uses:
     !! boundary jg belongs to parent cell cl = isect_lo + floor(jg/rr), and k = modulo(jg, rr) picks the rr-way split. The parent
@@ -163,8 +236,16 @@ contains
         amr_swap_depth = amr_swap_depth - 1
         ! inner restore: the enclosing swap frame still needs its slot installed and the sw_* buffers still hold the coarse state
         if (amr_swap_depth > 0) return
+        if (null_weights) call s_weno_frame_null_weights(.false.)  ! with the frame's extents and codes still installed
         m = sw_m; n = sw_n; p = sw_p
         idwint = sw_idwint; idwbuff = sw_idwbuff
+        amr_frame_bc = 0
+        call s_amr_set_face_codes(sw_bc)
+        if (amr_dfr_rl /= 0) then
+            amr_dfr_rl = 0
+            $:GPU_UPDATE(device='[amr_dfr_rl]')
+        end if
+        if (null_weights) call s_weno_fine_weights(.false.)
         ! restore full coarse coords
         #:for D, X, E in [(1, 'x', 'm'), (2, 'y', 'n'), (3, 'z', 'p')]
             if (amr_dim(${D}$)) then; ${X}$_cb = sw_${X}$_cb; ${X}$_cc = sw_${X}$_cc; d${X}$ = sw_d${X}$; end if
@@ -172,6 +253,10 @@ contains
         sync = .true.; if (present(sync_device)) sync = sync_device
         if (sync) call s_amr_sync_grid_state_to_device()
         if (hypoelasticity) call s_hypoelastic_update_fd_coeffs()
+        if (amr_cyl) then
+            amr_cyl_j0 = 0; amr_cyl_rl = 1
+            if (sync) call s_weno_update_coefficients_y()
+        end if
         if (igr) call s_amr_igr_restore_sigma()
 
     end subroutine s_amr_restore_coarse

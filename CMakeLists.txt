@@ -105,6 +105,14 @@ elseif ((CMAKE_Fortran_COMPILER_ID STREQUAL "NVHPC") OR (CMAKE_Fortran_COMPILER_
     if ((CMAKE_Fortran_COMPILER_VERSION VERSION_GREATER_EQUAL 26.5) AND (CMAKE_Fortran_COMPILER_VERSION VERSION_LESS 26.6) AND (MFC_OpenACC OR MFC_OpenMP))
         message(FATAL_ERROR "ERROR: NVHPC 26.5 cannot run MFC on GPUs: its compiler allocates ~115 GB of private arrays at the first kernel launch. Use another NVHPC release; CPU builds are not affected.\n${__err_msg}")
     endif()
+
+    # NVHPC 25.5 fort1 (OpenACC declare-create mirrors): putsname copies a name out of the symbol-name table after growing
+    # that table, and segfaults when the grow moved it to a new mmap. Whether a file crashes depends on the table's size, so
+    # unrelated edits trigger it. A 32 MiB mmap threshold (glibc's maximum) keeps the table on the heap.
+    # NVHPC fort2 (25.5 to 26.3, OpenMP offload): const_prop's is_alloc reads the ILI table at a symbol index, hundreds of KiB
+    # past its end, and segfaults when that is past the heap's end (m_amr_transfer, depending on -march and the runner). A
+    # 64 MiB top pad keeps the heap mapped that far.
+    set(CMAKE_Fortran_COMPILER_LAUNCHER "${CMAKE_COMMAND};-E;env;MALLOC_MMAP_THRESHOLD_=33554432;MALLOC_TOP_PAD_=67108864")
 elseif (CMAKE_Fortran_COMPILER_ID STREQUAL "AppleClang" OR CMAKE_C_COMPILER_ID STREQUAL "AppleClang")
     message(FATAL_ERROR "ERROR: MFC does not support the Apple Clang compilers. Please consult the documentation.\n${__err_msg}")
 endif()
@@ -198,8 +206,11 @@ if (MFC_SIMULATION)
                      MPI FFTW OpenACC OpenMP)
     # CCE 19.0.0 IPA inlining bugs:
     #   m_bubbles_EL:  castIsValid assertion (InstCombine/foldIntegerTypedPHI)
-    #   m_phase_change, m_mpi_common, m_start_up: bring_routine_resident SIGSEGV
+    #   m_phase_change, m_mpi_common, m_start_up, m_particles_EL: bring_routine_resident SIGSEGV
+    #     (IPA reads every *.acc.o in the build directory, including ones another job is writing)
     #   m_amr_regrid: kernel routines inlined into flattened host loops drop stores (garbage regrid indices)
+    #   m_cbc: wrong results whenever s_cbc's leading amr_in_fine_advance test changes form, though it never fires without
+    #     AMR (the volume fraction of a single-fluid CBC case drifted 2e-2 from 1)
     # GPU builds: apply -Oipa0 per-file to the files above. Whole-target
     # -Oipa0 is not safe for GPU builds — it breaks cross-file !$acc routine /
     # !DIR$ INLINEALWAYS device-call registration, causing runtime aborts.
@@ -214,6 +225,8 @@ if (MFC_SIMULATION)
                 "${CMAKE_BINARY_DIR}/fypp/simulation/m_mpi_common.fpp.f90"
                 "${CMAKE_BINARY_DIR}/fypp/simulation/m_start_up.fpp.f90"
                 "${CMAKE_BINARY_DIR}/fypp/simulation/m_amr_regrid.fpp.f90"
+                "${CMAKE_BINARY_DIR}/fypp/simulation/m_particles_EL.fpp.f90"
+                "${CMAKE_BINARY_DIR}/fypp/simulation/m_cbc.fpp.f90"
                 PROPERTIES COMPILE_OPTIONS "-Oipa0"
             )
         else()

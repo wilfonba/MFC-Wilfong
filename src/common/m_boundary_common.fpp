@@ -24,7 +24,7 @@ module m_boundary_common
     public :: bc_buffers
 
 #ifdef MFC_MPI
-    public :: MPI_BC_TYPE_TYPE, MPI_BC_BUFFER_TYPE
+    public :: mpi_bc_type_dtype, mpi_bc_buffer_dtype
 #endif
 
     !> Lagrangian-bubble beta (void-fraction) buffer bounds (#1290)
@@ -34,15 +34,19 @@ module m_boundary_common
 contains
 
     !> Allocate and set up boundary condition buffer arrays for all coordinate directions.
-    impure subroutine s_initialize_boundary_common_module(use_dirichlet_buffers, nvar_io)
+    impure subroutine s_initialize_boundary_common_module(use_dirichlet_buffers, nvar_io, primitive_ghosts)
 
         integer                       :: i, j, sys_size_alloc
         logical, intent(in), optional :: use_dirichlet_buffers
-        integer, intent(in), optional :: nvar_io  !< variables per BC-file record (default sys_size)
+        integer, intent(in), optional :: nvar_io           !< variables per BC-file record (default sys_size)
+        logical, intent(in), optional :: primitive_ghosts  !< the ghost fill acts on primitive variables
 
         dirichlet_from_buffers = .false.
         if (present(use_dirichlet_buffers)) dirichlet_from_buffers = use_dirichlet_buffers
-        $:GPU_UPDATE(device='[dirichlet_from_buffers]')
+        bc_wall_swirl_p = .false.
+        if (present(primitive_ghosts)) bc_wall_swirl_p = primitive_ghosts .and. grid_geometry == 3
+        ! the Dirichlet kernel tests amr_dfr_rl (AMR fine frames) on every call: a device copy made by declare create is undefined
+        $:GPU_UPDATE(device='[dirichlet_from_buffers, bc_wall_swirl_p, amr_dfr_lo, amr_dfr_rl]')
 
         @:ALLOCATE(bc_buffers(1:3, 1:2))
 
@@ -100,7 +104,33 @@ contains
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
         type(scalar_field), optional, intent(inout) :: q_T_sf
 
-        if (amr_in_fine_advance) return  ! AMR fine block: ghosts pre-filled from the coarse level
+        ! AMR fine block: ghosts pre-filled from the coarse level, except at the faces the block shares with the domain, whose
+        ! codes its frame installs in bc_x..bc_z (s_amr_domain_frame; every other face reads as interior): there the solver's own
+        ! fill acts from the block's cells, as on a uniform grid, in the solver's direction order. This covers the axis of an
+        ! axisymmetric block resting on it, and the theta faces of a 3D cylindrical block, which spans the whole azimuth, so its
+        ! periodic images are its own (after the axis rows, so the corners below the axis wrap too)
+
+        if (amr_in_fine_advance) then
+            if (bc_x%beg < 0) call s_populate_bc_direction(1, -1, bc_x, bc_type(1, 1), q_prim_vf, pb_in, mv_in, q_T_sf, bc_x%beg)
+            if (bc_x%end < 0) call s_populate_bc_direction(1, 1, bc_x, bc_type(1, 2), q_prim_vf, pb_in, mv_in, q_T_sf, bc_x%end)
+            #:if not MFC_CASE_OPTIMIZATION or num_dims > 1
+                if (n > 0) then
+                    if (bc_y%beg < 0) call s_populate_bc_direction(2, -1, bc_y, bc_type(2, 1), q_prim_vf, pb_in, mv_in, q_T_sf, &
+                        & bc_y%beg)
+                    if (bc_y%end < 0) call s_populate_bc_direction(2, 1, bc_y, bc_type(2, 2), q_prim_vf, pb_in, mv_in, q_T_sf, &
+                        & bc_y%end)
+                end if
+            #:endif
+            #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
+                if (p > 0) then
+                    if (bc_z%beg < 0) call s_populate_bc_direction(3, -1, bc_z, bc_type(3, 1), q_prim_vf, pb_in, mv_in, q_T_sf, &
+                        & bc_z%beg)
+                    if (bc_z%end < 0) call s_populate_bc_direction(3, 1, bc_z, bc_type(3, 2), q_prim_vf, pb_in, mv_in, q_T_sf, &
+                        & bc_z%end)
+                end if
+            #:endif
+            return
+        end if
 
         skip = .false.; if (present(skip_mpi)) skip = skip_mpi
         call s_populate_bc_direction(1, -1, bc_x, bc_type(1, 1), q_prim_vf, pb_in, mv_in, q_T_sf)
@@ -130,16 +160,17 @@ contains
 
     !> Populate the variable buffers along one direction and location by dispatching the per-cell BC routines over a physical
     !! boundary face; processor boundaries are left to the MPI exchange in s_populate_variables_buffers.
-    impure subroutine s_populate_bc_direction(bc_dir, bc_loc, bc_bounds, bc_type_edge, q_prim_vf, pb_in, mv_in, q_T_sf)
+    impure subroutine s_populate_bc_direction(bc_dir, bc_loc, bc_bounds, bc_type_edge, q_prim_vf, pb_in, mv_in, q_T_sf, bc_whole)
 
         integer, intent(in) :: bc_dir, bc_loc
+        integer, optional, intent(in) :: bc_whole  !< one code for the whole face (an AMR frame wider than bc_type_edge)
         type(int_bounds_info), intent(in) :: bc_bounds
         type(integer_field), intent(in) :: bc_type_edge
         type(scalar_field), dimension(sys_size), intent(inout) :: q_prim_vf
         real(stp), optional, dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:,1:), intent(inout) :: pb_in, mv_in
         type(scalar_field), optional, intent(inout) :: q_T_sf
         integer :: bc_edge, k_beg, k_end, l_beg, l_end
-        integer :: bc_code, k, l
+        integer :: bc_code, k, l, bc_fix
 
         if (bc_loc == -1) then
             bc_edge = bc_bounds%beg
@@ -157,11 +188,28 @@ contains
         else
             k_beg = -buff_size; k_end = m + buff_size; l_beg = -buff_size; l_end = n + buff_size
         end if
+        ! AMR fine frame: the transverse ghost rows already hold their cells (a seam's neighbour tile, or the coarse fill) before
+        ! this face is filled, where the uniform grid's later transverse halo brings them with the face filled; fill the face over
+        ! them too, so a corner is this face's condition of its own row, as there (a transverse domain face, filled after, still
+        ! overwrites its corners)
+        if (amr_in_fine_advance) then
+            if (bc_dir <= 1 .and. n > 0) then
+                k_beg = -buff_size; k_end = n + buff_size
+            end if
+            if (bc_dir <= 2 .and. p > 0) then
+                l_beg = -buff_size; l_end = p + buff_size
+            end if
+        end if
 
-        $:GPU_PARALLEL_LOOP(private='[l, k, bc_code]', collapse=2)
+        bc_fix = 0
+        if (present(bc_whole)) bc_fix = bc_whole
+
+        $:GPU_PARALLEL_LOOP(private='[l, k, bc_code]', collapse=2, copyin='[bc_fix]')
         do l = l_beg, l_end
             do k = k_beg, k_end
-                if (bc_dir == 1) then
+                if (bc_fix /= 0) then
+                    bc_code = bc_fix
+                else if (bc_dir == 1) then
                     bc_code = int(bc_type_edge%sf(0, k, l))
                 else if (bc_dir == 2) then
                     bc_code = int(bc_type_edge%sf(k, 0, l))
@@ -185,6 +233,12 @@ contains
                 case (BC_DIRICHLET)
                     call s_dirichlet(q_prim_vf, bc_dir, bc_loc, k, l, q_T_sf)
                 end select
+
+                if (surface_tension .and. (bc_code == BC_NO_SLIP_WALL .or. bc_code == BC_SLIP_WALL)) then
+                    call s_mirror_into_ghost_cells(q_prim_vf(eqn_idx%c), bc_dir, bc_loc, k, l, sgn=1._wp, off=1)
+                else if (surface_tension .and. bc_code == BC_CHAR_SLIP_WALL) then
+                    call s_mirror_into_ghost_cells(q_prim_vf(eqn_idx%c), bc_dir, bc_loc, k, l, sgn=1._wp, off=0)
+                end if
 
                 if (qbmm .and. (.not. polytropic) .and. present(pb_in) .and. present(mv_in) .and. (bc_code <= BC_GHOST_EXTRAP) &
                     & .and. .not. (bc_dir == 2 .and. bc_loc == -1 .and. bc_code == BC_AXIS)) then
@@ -265,8 +319,12 @@ contains
                 select case (bc_code)
                 case (BC_PERIODIC)
                     call s_color_function_periodic(c_divs, bc_dir, bc_loc, k, l)
-                case (BC_REFLECTIVE)
-                    call s_color_function_reflective(c_divs, bc_dir, bc_loc, k, l)
+                case (BC_REFLECTIVE, BC_SLIP_WALL, BC_NO_SLIP_WALL)
+                    call s_color_function_reflective(c_divs, bc_dir, bc_loc, k, l, 1)
+                case (BC_CHAR_SLIP_WALL)
+                    call s_color_function_reflective(c_divs, bc_dir, bc_loc, k, l, 0)
+                case (BC_AXIS)
+                    if (bc_dir == 2 .and. bc_loc == -1) call s_color_function_axis(c_divs, k, l)
                 case default
                     call s_color_function_ghost_cell_extrapolation(c_divs, bc_dir, bc_loc, k, l)
                 end select

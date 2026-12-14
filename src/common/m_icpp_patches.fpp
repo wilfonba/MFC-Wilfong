@@ -16,23 +16,16 @@ module m_icpp_patches
     use m_model  ! Subroutine(s) related to STL files
     use m_derived_types  ! Definitions of the derived types
     use m_global_parameters
-    use m_constants, only: max_2d_fourier_modes, max_sph_harm_degree, small_radius
+    use m_constants, only: max_2d_fourier_modes, max_sph_harm_degree, small_radius, BC_PERIODIC
     use m_helper_basic
     use m_helper
     use m_mpi_common
     use m_assign_variables
-    use m_mpi_common
     use m_variables_conversion
 
     implicit none
 
-    private; public :: s_apply_icpp_patches
-
-#ifdef MFC_MIXED_PRECISION
-    integer, parameter :: pid_kind = 1  !< Kind of patch_id_fp: one byte per cell in mixed precision
-#else
-    integer, parameter :: pid_kind = kind(0)
-#endif
+    private; public :: s_apply_icpp_patches, s_apply_ib_thermal_layers
 
     real(wp)          :: x_centroid, y_centroid, z_centroid
     real(wp)          :: length_x, length_y, length_z
@@ -41,7 +34,7 @@ module m_icpp_patches
     real(wp)          :: eta                                 !< Pseudo volume fraction for patch boundary smoothing
     real(wp)          :: cart_y, cart_z
     type(bounds_info) :: x_boundary, y_boundary, z_boundary  !< Patch boundary locations in x, y, z
-    character(len=5)  :: istr                                !< string to store int to string result for error checking
+    character(len=5)  :: istr                                !< used by the @:Hardcoded*D() macro expansions
 
 contains
 
@@ -174,6 +167,58 @@ contains
         end if
 
     end subroutine s_apply_icpp_patches
+
+    !> Start the gas around each prescribed-temperature circle/sphere IB in the conduction solution for a wall impulsively brought
+    !! to Twall a time t0 ago, T = T_inf + (Twall - T_inf)*(R/r)^((d-1)/2)*erfc((r - R)/delta), delta = 2*sqrt(alpha*t0). Exact for
+    !! a sphere and the leading-order term for a cylinder (Carslaw & Jaeger). Pressure and composition are kept, so density scales
+    !! as T_inf/T. Where layers overlap, the IB with the largest temperature change sets the cell. On the cells of frame g; span is
+    !! the domain's extent per direction (periodic images).
+    impure subroutine s_apply_ib_thermal_layers(q_prim_vf, q_T_sf, g, span)
+
+        type(scalar_field), dimension(sys_size), intent(inout) :: q_prim_vf
+        type(scalar_field), intent(inout)                      :: q_T_sf
+        type(ic_grid), intent(in)                              :: g
+        real(wp), intent(in)                                   :: span(3)
+        ! erfc(6) ~ 2e-17: beyond 6 delta a layer changes nothing
+        real(wp), parameter :: reach = 6._wp
+        real(wp)            :: x(3), c(3), r, R_ib, dT, dT_i, T_inf
+        logical             :: periodic(3)
+        integer             :: i, j, k, l, d
+
+        periodic = [bc_x%beg == BC_PERIODIC, bc_y%beg == BC_PERIODIC, bc_z%beg == BC_PERIODIC]
+
+        do l = 0, g%p
+            do k = 0, g%n
+                do j = 0, g%m
+                    x = 0._wp
+                    x(1) = g%x_cc(j)
+                    if (g%n > 0) x(2) = g%y_cc(k)
+                    if (g%p > 0) x(3) = g%z_cc(l)
+                    T_inf = q_T_sf%sf(j, k, l)
+                    dT = 0._wp
+                    do i = 1, num_ibs
+                        if (.not. patch_ib(i)%thermal_layer > 0._wp) cycle
+                        c = [patch_ib(i)%x_centroid, patch_ib(i)%y_centroid, patch_ib(i)%z_centroid]
+                        do d = 1, num_dims
+                            c(d) = x(d) - c(d)
+                            if (periodic(d)) c(d) = c(d) - span(d)*nint(c(d)/span(d))
+                        end do
+                        r = norm2(c(1:num_dims))
+                        R_ib = patch_ib(i)%radius
+                        if (r - R_ib > reach*patch_ib(i)%thermal_layer) cycle
+                        dT_i = (patch_ib(i)%Twall - T_inf)*(R_ib/max(r, R_ib))**(0.5_wp*real(num_dims - 1, &
+                                & wp))*erfc(max(r - R_ib, 0._wp)/patch_ib(i)%thermal_layer)
+                        if (abs(dT_i) > abs(dT)) dT = dT_i
+                    end do
+                    if (dT /= 0._wp) then
+                        q_prim_vf(eqn_idx%cont%beg)%sf(j, k, l) = q_prim_vf(eqn_idx%cont%beg)%sf(j, k, l)*T_inf/(T_inf + dT)
+                        q_T_sf%sf(j, k, l) = T_inf + dT
+                    end if
+                end do
+            end do
+        end do
+
+    end subroutine s_apply_ib_thermal_layers
 
     !> The line segment patch is a 1D geometry that may be used, for example, in creating a Riemann problem. The geometry of the
     !! patch is well-defined when its centroid and length in the x-coordinate direction are provided. Note that the line segment
@@ -386,8 +431,11 @@ contains
                     ! Updating the patch identities bookkeeping variable
                     if (1._wp - eta < sgm_eps) patch_id_fp(i, j, 0) = patch_id
 
-                    q_prim_vf(eqn_idx%alf)%sf(i, j, &
-                              & 0) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp)**2._wp)
+                    ! eqn_idx%alf is the void fraction only with Euler-Euler bubbles; otherwise it is alpha_rho(1)
+                    if (bubbles_euler) then
+                        q_prim_vf(eqn_idx%alf)%sf(i, j, &
+                                  & 0) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp)**2._wp)
+                    end if
                 end if
             end do
         end do
@@ -430,7 +478,12 @@ contains
         do k = 0, g%p
             do j = 0, g%n
                 do i = 0, g%m
-                    myr = sqrt((g%x_cc(i) - x_centroid)**2 + (g%y_cc(j) - y_centroid)**2)
+                    if (grid_geometry == 3) then
+                        call s_convert_cylindrical_to_cartesian_coord(g%y_cc(j), g%z_cc(k))
+                    else
+                        cart_y = g%y_cc(j)
+                    end if
+                    myr = sqrt((g%x_cc(i) - x_centroid)**2 + (cart_y - y_centroid)**2)
 
                     if (myr <= radius + thickness/2._wp .and. myr >= radius - thickness/2._wp &
                         & .and. patch_icpp(patch_id)%alter_patch(patch_id_fp(i, j, k))) then
@@ -444,8 +497,12 @@ contains
                         ! Updating the patch identities bookkeeping variable
                         if (1._wp - eta < sgm_eps) patch_id_fp(i, j, k) = patch_id
 
-                        q_prim_vf(eqn_idx%alf)%sf(i, j, &
-                                  & k) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp)**2._wp)
+                        ! eqn_idx%alf is the void fraction only with Euler-Euler bubbles; otherwise it is alpha_rho(1)
+                        if (bubbles_euler) then
+                            q_prim_vf(eqn_idx%alf)%sf(i, j, &
+                                      & k) = patch_icpp(patch_id)%alpha(1)*exp(-0.5_wp*((myr - radius)**2._wp)/(thickness/3._wp) &
+                                      & **2._wp)
+                        end if
                     end if
                 end do
             end do
@@ -1280,10 +1337,11 @@ contains
     !> Convert cylindrical (r, theta) coordinates to Cartesian (y, z) module variables.
     subroutine s_convert_cylindrical_to_cartesian_coord(cyl_y, cyl_z)
 
-        real(wp), intent(in) :: cyl_y, cyl_z
+        real(wp), intent(in)   :: cyl_y, cyl_z
+        real(wp), dimension(3) :: cart
 
-        cart_y = cyl_y*sin(cyl_z)
-        cart_z = cyl_y*cos(cyl_z)
+        cart = f_cyl_to_cart([0._wp, cyl_y, cyl_z])
+        cart_y = cart(2); cart_z = cart(3)
 
     end subroutine s_convert_cylindrical_to_cartesian_coord
 
@@ -1293,7 +1351,7 @@ contains
         real(wp), dimension(1:3), intent(in) :: cyl
         real(wp), dimension(1:3)             :: cart
 
-        cart = (/cyl(1), cyl(2)*sin(cyl(3)), cyl(2)*cos(cyl(3))/)
+        cart = f_cyl_to_cart(cyl)
 
     end function f_convert_cyl_to_cart
 

@@ -61,8 +61,8 @@ contains
         real(wp) :: TvF                   !< total volume fraction
         logical :: ptg_conv               !< pTg Newton solver converged
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3) :: p_infpT, sk, hk, gk, ek, rhok
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), dimension(amd_num_fluids_max) :: p_infpT, sk, hk, gk, ek, rhok
         #:else
             real(wp), dimension(num_fluids) :: p_infpT, sk, hk, gk, ek, rhok
         #:endif
@@ -218,7 +218,7 @@ contains
             mQ = mQ + q_cons_vf(i + eqn_idx%cont%beg - 1)%sf(j, k, l)*qvs(i)
         end do
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             if (num_fluids < 3) then
                 $:GPU_LOOP(parallelism='[seq]')
                 do i = num_fluids + 1, 3
@@ -349,6 +349,7 @@ contains
         real(wp), dimension(2, 2)                              :: Jac, InvJac
         real(wp), dimension(2)                                 :: R2D, R2D_try, DeltamP
         real(wp)                                               :: mCP, mCPD, mCVGP, mCVGP2, mQ
+        real(wp)                                               :: TS_try, mCP_try, mCPD_try, mCVGP_try, mCVGP2_try, mQ_try
         real(wp)                                               :: ml, ml_try, mT, pS_try, pmin, lambda, resnorm, resnorm_try
         real(wp)                                               :: dFdT, dTdm, dTdp, detJ
         integer                                                :: ns, ls
@@ -420,14 +421,21 @@ contains
             do ls = 1, ptg_ls_max
                 ml_try = min(max(ml + lambda*DeltamP(1), 0.0_wp), mT)
                 pS_try = max(pS + lambda*DeltamP(2), pmin)
-                call s_compute_ptg_residual(ml_try, mT, pS_try, j, k, l, q_cons_vf, rhoe, R2D_try, TS, mCP, mQ, mCVGP, mCVGP2, mCPD)
+                call s_compute_ptg_residual(ml_try, mT, pS_try, j, k, l, q_cons_vf, rhoe, R2D_try, TS_try, mCP_try, mQ_try, &
+                                            & mCVGP_try, mCVGP2_try, mCPD_try)
                 resnorm_try = sqrt(R2D_try(1)**2 + R2D_try(2)**2)
                 if ((resnorm_try < resnorm) .or. (ls == ptg_ls_max)) exit
                 lambda = 0.5_wp*lambda
             end do
 
-            ! accept the trial state (TS, mCP, mQ, mCVGP, mCVGP2, mCPD already set to it by the last call)
+            ! Stop when no backtracking step reduces the residual (e.g. clamped at single-phase boundary
+            ! ml = 0 or ml = mT, at round-off, or NaN), preserving the last accepted state for pT fallback.
+            if (.not. (resnorm_try < resnorm)) exit
+
+            ! accept the trial state
             ml = ml_try; pS = pS_try; R2D = R2D_try; resnorm = resnorm_try
+            TS = TS_try; mCP = mCP_try; mQ = mQ_try
+            mCVGP = mCVGP_try; mCVGP2 = mCVGP2_try; mCPD = mCPD_try
         end do
 
         ! commit the reacting masses (mT conserved) and set the common temperature

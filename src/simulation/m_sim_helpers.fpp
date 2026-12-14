@@ -18,7 +18,7 @@ module m_sim_helpers
     implicit none
 
     private; public :: s_compute_cell_state, s_compute_cell_diffusivity, s_compute_stability_from_dt, s_compute_dt_from_cfl, &
-        & s_amr_scale_stability, dt_limiter, dt_limiter_names
+        & s_amr_scale_stability, f_amr_cyl3_fine_tlim, dt_limiter, dt_limiter_names
 
     !> Criterion currently limiting the adaptive time step (ICFL, VCFL, CCFL, TCFL, the collision cap, or the ramp limiter)
     character(len=4)                          :: dt_limiter = 'none'
@@ -31,8 +31,8 @@ contains
     subroutine s_compute_capillary_rho(alpha, alpha_rho, rho_c)
 
         $:GPU_ROUTINE(function_name='s_compute_capillary_rho', parallelism='[seq]', cray_inline=True)
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
@@ -57,7 +57,8 @@ contains
         real(wp)            :: fltr_dtheta
         integer             :: Nfq
 
-        if (grid_geometry == 3) then
+        if (grid_geometry == 3 .and. bc_y%beg < 0) then
+            ! Only the rank holding the axis filters its first rings (s_apply_fourier_filter)
             if (k == 0) then
                 fltr_dtheta = 2._wp*pi*y_cb(0)/3._wp
             else if (k <= fourier_rings) then
@@ -66,11 +67,45 @@ contains
             else
                 fltr_dtheta = y_cb(k - 1)*dz(l)
             end if
+        else if (grid_geometry == 3) then
+            fltr_dtheta = y_cb(k - 1)*dz(l)
         else
             fltr_dtheta = 0._wp
         end if
 
     end function f_compute_filtered_dtheta
+
+    !> 3D cylindrical AMR: the inviscid time limit min(dx/(|u|+c), dy/(|v|+c), dtheta_f/(|w|+c)) of the finest cells over coarse
+    !! cell (j, k, l), refined rf times. Their axial and radial widths are the coarse ones over rf; their azimuthal width is each
+    !! fine ring's own, as f_compute_filtered_dtheta takes it on level 0: a fine block filters global fine ring jg <
+    !! rf*(fourier_rings + 1) (s_apply_fourier_filter_block) out of rf*(p + 1) cells, which is not the coarse width over rf.
+    function f_amr_cyl3_fine_tlim(vel, c, j, k, l, rf) result(tlim)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), dimension(num_vels), intent(in) :: vel
+        real(wp), intent(in)                      :: c, rf
+        integer, intent(in)                       :: j, k, l
+        real(wp)                                  :: tlim, r_in, hf, arc, fa
+        integer                                   :: ir, b, jg, nfq
+
+        ir = nint(rf); hf = dy(k)/real(ir, wp)
+        fa = huge(1._wp)
+        do b = 0, ir - 1
+            jg = ir*k + b
+            r_in = y_cb(k - 1) + real(b, wp)*hf
+            if (bc_y%beg < 0 .and. jg == 0) then
+                arc = 2._wp*pi*(r_in + hf)/3._wp
+            else if (bc_y%beg < 0 .and. jg < ir*(fourier_rings + 1)) then
+                nfq = min(floor(2._wp*real(jg, wp)*pi), (ir*(p + 1))/2 + 1)
+                arc = 2._wp*pi*r_in/real(nfq, wp)
+            else
+                arc = r_in*dz(l)/real(ir, wp)
+            end if
+            fa = min(fa, arc)
+        end do
+        tlim = min(dx(j)/(real(ir, wp)*(abs(vel(1)) + c)), hf/(abs(vel(2)) + c), fa/(abs(vel(3)) + c))
+
+    end function f_amr_cyl3_fine_tlim
 
     !> Sum over directions of 1/spacing^2 at cell (j, k, l). An explicit diffusion with diffusivity D is RK-stable for D*dt*sum <=
     !! 2.51/4 (RK3; 2/4 for RK1 and RK2), so the diffusive CFL numbers are D*dt*sum
@@ -110,9 +145,9 @@ contains
         $:GPU_ROUTINE(function_name='s_compute_cell_state',parallelism='[seq]', cray_inline=True)
 
         type(scalar_field), intent(in), dimension(sys_size) :: q_prim_vf
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), intent(inout), dimension(3) :: alpha, alpha_rho
-            real(wp), intent(inout), dimension(3) :: vel
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), intent(inout), dimension(amd_num_fluids_max) :: alpha, alpha_rho
+            real(wp), intent(inout), dimension(num_dims_max)       :: vel
         #:else
             real(wp), intent(inout), dimension(num_fluids) :: alpha, alpha_rho
             real(wp), intent(inout), dimension(num_vels)   :: vel
@@ -163,8 +198,8 @@ contains
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
         type(scalar_field), intent(in)                      :: q_T_sf
         real(wp), intent(in)                                :: pres, rho
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
@@ -230,8 +265,8 @@ contains
         real(wp), intent(inout)                   :: vcfl, Rc, ccfl, tcfl
         real(wp), dimension(2), intent(in)        :: Re_l
         real(wp), intent(in)                      :: Dth
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif
@@ -338,8 +373,8 @@ contains
         real(wp), dimension(4), intent(out)       :: max_dt
         real(wp), dimension(2), intent(in)        :: Re_l
         real(wp), intent(in)                      :: Dth
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3), intent(in) :: alpha, alpha_rho
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), dimension(amd_num_fluids_max), intent(in) :: alpha, alpha_rho
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha, alpha_rho
         #:endif

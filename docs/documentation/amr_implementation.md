@@ -70,6 +70,12 @@ installs a block's (or batch's) grid, recomputes the spacing-dependent coefficie
 during the fine advance must be swapped there (see the swap contract at the `sw_*` declarations in `m_amr_state`) or
 refreshed at its use site, including its device copy. CCE OpenACC reads a stale device copy.
 
+In 2D axisymmetric coordinates (`amr_cyl`) the swap also sets `bc_y%%beg`. A block that rests on the axis gets the axis code, and every
+other block gets an interior code, so the axis-row treatments (the hoop source, the viscous stress, the capillary hoop
+term) act on the axis rows of a fine block and nowhere else. The swap recomputes the WENO y-coefficients for each block, since the
+base grid is non-uniform at the axis. Restriction, prolongation, the ghost fill and the reflux weight each child by its volume
+\f$r\,\Delta r\f$ (`f_amr_cyl_child_w`, `f_amr_cyl_child_xi`), and stacked batches are off.
+
 AMR fails closed on physics switches. With `amr = T` the case validator rejects any logical switch set true that
 is not in `AMR_VETTED_FLAGS` (`toolchain/mfc/case_validator.py`). New physics joins that list only after it meets the
 swap contract above and has an AMR test.
@@ -122,8 +128,14 @@ cell advances exactly as the same cell of a uniform fine grid. To test this, `./
 with one static block (the case's `amr_block_beg`/`amr_block_end`, else the central half of the domain) and on a uniform
 grid at the block's resolution. The command then averages the fine run onto the block's cells and prints the largest
 relative difference by distance from the block edge. The core is the cells farther from every edge than one
-reconstruction stencil per Runge-Kutta stage and step. The check passes when the core differs by less than `--tol`
-(default `1e-8`).
+reconstruction stencil per Runge-Kutta stage and step. Block edges resting on a domain face a block may touch are not
+coarse-fine edges and do not count, so the core reaches the cells next to such a face. The check passes when the core
+differs by less than `--tol` (default `1e-8`).
+
+With `--levels L` the case runs a static hierarchy of `L` levels and the uniform run is `amr_ref_ratio`\f$^L\f$ times
+finer. The core is that of the innermost block, at the stencil reach of its level, and outer levels exclude the cells
+within their own reach of their coarse-fine edges. The nested regions are taken from the run's
+`[amr] static block level` lines.
 
 The case needs a fixed `dt`, `t_step_start = 0`, and an initial condition that survives interpolation from the coarse
 grid. Piecewise-constant patches whose faces lie on coarse cell faces, with part of the flow inside the core, form such
@@ -137,8 +149,9 @@ A switch joins `AMR_VETTED_FLAGS` once a case that uses it passes this check and
 ## Instrumentation
 
 `rank_time_wrt = T` brackets the step phases (`PH_*` in `m_phase_timing`) with device-synchronizing timers and prints
-mean, max and imbalance per phase as well as the block-balance report at each regrid. The brackets return immediately
-when the switch is off.
+mean, max and imbalance per phase as well as the block-balance report at each regrid. Regrid's rows split it into halo,
+tag, cluster (bisect `cl.bis`, union `cl.uni`, merge `cl.mrg`), shape, checks (`rg.chk`: nest, snap, caps,
+disjointness), owners, migration, build and reconcile. The brackets return immediately when the switch is off.
 
 ## Invariants and traps
 

@@ -10,12 +10,13 @@ module m_amr_stage
 
     use m_derived_types  ! scalar_field, integer_field
     use m_global_parameters
+    use m_amr_cyl, only: amr_cyl
     use m_phase_timing
     use m_amr_registers, only: s_amr_apply_reflux, amr_rk_c
     use m_phase_change, only: s_infinite_relaxation_k
     use m_reactive_burn, only: s_reactive_burn_substep
-    use m_chemistry, only: s_chemistry_reaction_substep
-    use m_icpp_patches, only: s_apply_icpp_patches
+    use m_chemistry, only: s_chemistry_reaction_substep, s_compute_T_from_primitives
+    use m_icpp_patches, only: s_apply_icpp_patches, s_apply_ib_thermal_layers
     use m_assign_variables, only: s_initialize_assign_variables_module
     use m_variables_conversion, only: s_convert_primitive_to_conservative_variables, s_initialize_mv, s_initialize_pb
     use m_mpi_common, only: s_mpi_allreduce_sum
@@ -182,6 +183,13 @@ contains
                 ! this substage's time: fraction th0 + dth*(k + c_s)/rr of the coarse step dtl*rr/dth
                 t_rhs = f_step_time(th0 + fs*dth*(real(k, wp) + amr_rk_c(s)), t_step, rr*dtl/dth)
                 $:GPU_UPDATE(device='[t_rhs]')
+                ! a Dirichlet inflow's ramp at the substage's own time, as the coarse stages set it (m_time_steppers)
+                if (any([bc_x%vel_in_ramp, bc_y%vel_in_ramp, bc_z%vel_in_ramp] > 0._wp)) then
+                    bc_vel_ramp = [f_vel_ramp(bc_x%vel_in_ramp, bc_x%vel_in_t0, bc_x%vel_in_frac0, t_rhs), &
+                                              & f_vel_ramp(bc_y%vel_in_ramp, bc_y%vel_in_t0, bc_y%vel_in_frac0, t_rhs), &
+                                              & f_vel_ramp(bc_z%vel_in_ramp, bc_z%vel_in_t0, bc_z%vel_in_frac0, t_rhs)]
+                    $:GPU_UPDATE(device='[bc_vel_ramp]')
+                end if
                 call s_amr_fill_sub(lev, q_new, fs*(real(k, wp) + amr_rk_c(s)), th0, dth)
                 call s_amr_ib_pose(th0 + fs*dth*(real(k, wp) + amr_rk_c(s)))
                 call s_amr_fine_stage_advance_batched(s, coefs(s,:), bc_type, q_T_sf, pb_in, rhs_pb, mv_in, rhs_mv, t_step)
@@ -560,7 +568,8 @@ contains
                 end do
                 call s_amr_ic_on_frame(q_ic, 0)
                 do i = 1, sys_size
-                    if (maxval(abs(q_ic(i)%sf - real(q_cons(i)%sf(0:m,0:n,0:p), wp))) > tol*maxval(abs(q_ic(i)%sf))) bad = 1._wp
+                    if (maxval(abs(real(q_ic(i)%sf, wp) - real(q_cons(i)%sf(0:m,0:n,0:p), wp))) > tol*maxval(abs(real(q_ic(i)%sf, &
+                        & wp)))) bad = 1._wp
                     deallocate (q_ic(i)%sf)
                 end do
             end if
@@ -580,15 +589,12 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons
         integer, intent(in)                                    :: lev
         type(scalar_field), dimension(sys_size)                :: q_prim
+        type(scalar_field)                                     :: q_T
         type(ic_grid)                                          :: g
+        type(int_bounds_info), dimension(3)                    :: ib_box
         integer                                                :: i
         real(wp)                                               :: rl
-
-#ifdef MFC_MIXED_PRECISION
-        integer(kind=1), allocatable, dimension(:,:,:) :: patch_id_fp
-#else
-        integer, allocatable, dimension(:,:,:) :: patch_id_fp
-#endif
+        integer(pid_kind), allocatable, dimension(:,:,:)       :: patch_id_fp
 
         g%m = m; g%n = n; g%p = p
         rl = real(amr_ref_ratio, wp)**lev
@@ -598,6 +604,8 @@ contains
         g%dy_cell = 0._wp; g%dz_cell = 0._wp
         if (n > 0) then
             g%y_cc = y_cc; g%dy_cell = minval(dy(0:n)); g%dy_min = rl*g%dy_cell
+            ! 2D axisymmetric: smooth over the regular level-0 cells, not the half-width axis cell (as pre_process does)
+            if (amr_cyl) g%dy_min = minval(amr_gycb(1:n_glb) - amr_gycb(0:n_glb - 1))
         end if
         if (p > 0) then
             g%z_cc = z_cc; g%dz_cell = minval(dz(0:p)); g%dz_min = rl*g%dz_cell
@@ -607,6 +615,16 @@ contains
             allocate (q_prim(i)%sf(0:m,0:n,0:p)); q_prim(i)%sf = 0._wp
         end do
         call s_apply_icpp_patches(patch_id_fp, q_prim, g)
+        ! pre_process's initial layers around the bodies (patch_ib%thermal_layer), on this frame's cells
+        if (chemistry .and. ib) then
+            if (any(patch_ib(1:num_ibs)%thermal_layer > 0._wp)) then
+                allocate (q_T%sf(0:m,0:n,0:p))
+                ib_box(1)%beg = 0; ib_box(1)%end = m; ib_box(2)%beg = 0; ib_box(2)%end = n; ib_box(3)%beg = 0; ib_box(3)%end = p
+                call s_compute_T_from_primitives(q_T, q_prim, ib_box)
+                call s_apply_ib_thermal_layers(q_prim, q_T, g, glb_bounds(:)%end - glb_bounds(:)%beg)
+                deallocate (q_T%sf)
+            end if
+        end if
         call s_convert_primitive_to_conservative_variables(q_prim, q_cons)
         do i = 1, sys_size
             deallocate (q_prim(i)%sf)

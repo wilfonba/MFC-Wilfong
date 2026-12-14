@@ -89,6 +89,9 @@ module m_global_parameters_common
 
     !> Set only by the AMR fine-level advance; declared here so m_boundary_common can read it.
     logical :: amr_in_fine_advance = .false.
+    !> AMR fine frame: the boundary code of each face of the block being advanced that rests on a domain face the fine advance fills
+    !! from the block's own cells ((d, 1) low, (d, 2) high; 0 on every other face). Set by the simulation's fine-frame swap.
+    integer :: amr_frame_bc(3, 2) = 0
 
     !> @name Processor coordinates and parallel-IO addressing (identical declaration across all three targets)
     !> @{
@@ -322,6 +325,9 @@ contains
         ! Option for Lustre file system (Darter/Comet/Stampede)
         call MPI_INFO_CREATE(mpi_info_int, ierr)
         call MPI_INFO_SET(mpi_info_int, 'romio_ds_write', 'disable', ierr)
+        ! Cray MPICH: stripe new files over all Lustre OSTs (site defaults can be 1 stripe, serializing shared-file writes); MPICH's
+        ! ROMIO ignores -1
+        call MPI_INFO_SET(mpi_info_int, 'striping_factor', '-1', ierr)
 
         ! Option for UNIX file system (Hooke/Thomson) WRITE(mpiiofs, '(A)') '/ufs_' mpiiofs = TRIM(mpiiofs) mpi_info_int =
         ! MPI_INFO_NULL
@@ -489,7 +495,6 @@ contains
             patch_icpp(i)%a(7) = dflt_real
             patch_icpp(i)%a(8) = dflt_real
             patch_icpp(i)%a(9) = dflt_real
-            patch_icpp(i)%non_axis_sym = .false.
             patch_icpp(i)%fourier_cos(:) = 0._wp
             patch_icpp(i)%fourier_sin(:) = 0._wp
             patch_icpp(i)%modal_clip_r_to_min = .false.

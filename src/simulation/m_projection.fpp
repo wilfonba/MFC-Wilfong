@@ -140,7 +140,7 @@ contains
         #:endfor
         $:GPU_UPDATE(device='[face_bounds, plane_bounds, ghost_bounds]')
 
-        well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_well_balanced
+        well_balanced_st = surface_tension .and. surface_tension_model == surface_tension_model_csf
         $:GPU_UPDATE(device='[well_balanced_st]')
         if (well_balanced_st) then
             @:ALLOCATE(curv(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:2))
@@ -321,10 +321,10 @@ contains
     end function f_face_bc
 
     !> Advective RHS of one direction sweep, upwinded on the face velocity; energy is rebuilt from p after the pressure solve
-    subroutine s_projection_rhs(id, qL_prim_rsx_vf, qR_prim_rsx_vf, q_prim_vf, rhs_vf, bc_type)
+    subroutine s_projection_rhs(id, qL_prim_rs_vf, qR_prim_rs_vf, q_prim_vf, rhs_vf, bc_type)
 
         integer, intent(in) :: id
-        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rsx_vf, qR_prim_rsx_vf
+        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
         type(scalar_field), dimension(sys_size), intent(inout) :: rhs_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
@@ -412,31 +412,33 @@ contains
                                     alpha_up = real(q_prim_vf(eqn_idx%adv%beg + i - 1)%sf(${SF(' + 1')}$), wp)
                                     alpha_rho_up = real(q_prim_vf(i)%sf(${SF(' + 1')}$), wp)
                                 else if (upwind_l) then
-                                    alpha_up = qL_prim_rsx_vf(j, k, l, eqn_idx%adv%beg + i - 1)
-                                    alpha_rho_up = qL_prim_rsx_vf(j, k, l, i)
+                                    alpha_up = qL_prim_rs_vf(j, k, l, eqn_idx%adv%beg + i - 1)
+                                    alpha_rho_up = qL_prim_rs_vf(j, k, l, i)
                                 else
-                                    alpha_up = qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
-                                    alpha_rho_up = qR_prim_rsx_vf(${SF(' + 1')}$, i)
+                                    alpha_up = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
+                                    alpha_rho_up = qR_prim_rs_vf(${SF(' + 1')}$, i)
                                 end if
-                                flux_rsx_vf(j, k, l, eqn_idx%adv%beg + i - 1) = alpha_up*u_f
-                                flux_rsx_vf(j, k, l, i) = alpha_rho_up*u_f
+                                flux_rs_vf(j, k, l, eqn_idx%adv%beg + i - 1) = alpha_up*u_f
+                                flux_rs_vf(j, k, l, i) = alpha_rho_up*u_f
                                 mass_flux = mass_flux + alpha_rho_up*u_f
                             end do
                             ! Momentum rides on the summed mass flux, so mass and momentum move with one operator
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, num_dims
                                 if (near_ib .and. upwind_l) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
-                                                & - 1)%sf(j, k, l), wp)
+                                    flux_rs_vf(j, k, l, &
+                                               & eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
+                                               & - 1)%sf(j, k, l), wp)
                                 else if (near_ib) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
-                                                & - 1)%sf(${SF(' + 1')}$), wp)
+                                    flux_rs_vf(j, k, l, &
+                                               & eqn_idx%mom%beg + i - 1) = mass_flux*real(q_prim_vf(eqn_idx%mom%beg + i &
+                                               & - 1)%sf(${SF(' + 1')}$), wp)
                                 else if (upwind_l) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qL_prim_rsx_vf(j, k, l, &
-                                                & eqn_idx%mom%beg + i - 1)
+                                    flux_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qL_prim_rs_vf(j, k, l, &
+                                               & eqn_idx%mom%beg + i - 1)
                                 else
-                                    flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qR_prim_rsx_vf(${SF(' + 1')}$, &
-                                                & eqn_idx%mom%beg + i - 1)
+                                    flux_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = mass_flux*qR_prim_rs_vf(${SF(' + 1')}$, &
+                                               & eqn_idx%mom%beg + i - 1)
                                 end if
                             end do
                             #:if chemistry
@@ -448,11 +450,11 @@ contains
                                     else if (near_ib) then
                                         alpha_up = real(q_prim_vf(i)%sf(${SF(' + 1')}$), wp)
                                     else if (upwind_l) then
-                                        alpha_up = qL_prim_rsx_vf(j, k, l, i)
+                                        alpha_up = qL_prim_rs_vf(j, k, l, i)
                                     else
-                                        alpha_up = qR_prim_rsx_vf(${SF(' + 1')}$, i)
+                                        alpha_up = qR_prim_rs_vf(${SF(' + 1')}$, i)
                                     end if
-                                    flux_rsx_vf(j, k, l, i) = mass_flux*alpha_up
+                                    flux_rs_vf(j, k, l, i) = mass_flux*alpha_up
                                 end do
                             #:endif
                             if (near_ib .and. upwind_l) then
@@ -460,16 +462,16 @@ contains
                             else if (near_ib) then
                                 face_flux(j, k, l) = u_f*real(q_prim_vf(eqn_idx%E)%sf(${SF(' + 1')}$), wp)
                             else if (upwind_l) then
-                                face_flux(j, k, l) = u_f*qL_prim_rsx_vf(j, k, l, eqn_idx%E)
+                                face_flux(j, k, l) = u_f*qL_prim_rs_vf(j, k, l, eqn_idx%E)
                             else
-                                face_flux(j, k, l) = u_f*qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%E)
+                                face_flux(j, k, l) = u_f*qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%E)
                             end if
                             ! The color function is not reconstructed; upwind its cell value
                             if (surface_tension) then
                                 if (upwind_l) then
-                                    flux_rsx_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(j, k, l), wp)
+                                    flux_rs_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(j, k, l), wp)
                                 else
-                                    flux_rsx_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(${SF(' + 1')}$), wp)
+                                    flux_rs_vf(j, k, l, eqn_idx%c) = u_f*real(q_prim_vf(eqn_idx%c)%sf(${SF(' + 1')}$), wp)
                                 end if
                             end if
                         end do
@@ -486,8 +488,8 @@ contains
                                 ! Energy is rebuilt from the solved pressure, not transported
                                 if (i /= eqn_idx%E .and. .not. (model_eqns == model_eqns_6eq .and. i >= eqn_idx%int_en%beg &
                                     & .and. i <= eqn_idx%int_en%end)) then
-                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((flux_rsx_vf(${SF(' - 1')}$, &
-                                           & i) - flux_rsx_vf(j, k, l, i))/d${XYZ}$(${SV}$), stp)
+                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((flux_rs_vf(${SF(' - 1')}$, &
+                                           & i) - flux_rs_vf(j, k, l, i))/d${XYZ}$(${SV}$), stp)
                                 end if
                             end do
                             p_rate(j, k, l) = p_rate(j, k, l) + (face_flux(${SF(' - 1')}$) - face_flux(j, k, l))/d${XYZ}$(${SV}$)
@@ -502,10 +504,10 @@ contains
 
     !> Face data that the viscous and capillary source fluxes otherwise take from a Riemann solve: interface Reynolds numbers, the
     !! mean face velocity, and for surface tension the face velocity whose divergence makes the color function advect
-    subroutine s_projection_face_props(id, qL_prim_rsx_vf, qR_prim_rsx_vf)
+    subroutine s_projection_face_props(id, qL_prim_rs_vf, qR_prim_rs_vf)
 
         integer, intent(in)                                                                 :: id
-        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rsx_vf, qR_prim_rsx_vf
+        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
 
         #:if not MFC_CASE_OPTIMIZATION and USING_AMD
             real(wp), dimension(3) :: alpha_L, alpha_R
@@ -528,8 +530,8 @@ contains
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (id == ${NORM_DIR}$) then
                 #:if chemistry
-                    $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, alpha_L, alpha_R, Re_L, Re_R, Ys_L, Ys_R, T_L, T_R, &
-                                        & mol_weight]')
+                    $:GPU_PARALLEL_LOOP(collapse=3, &
+                                        & private='[i, j, k, l, alpha_L, alpha_R, Re_L, Re_R, Ys_L, Ys_R, T_L, T_R, mol_weight]')
                 #:else
                     $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, alpha_L, alpha_R, Re_L, Re_R]')
                 #:endif
@@ -539,8 +541,8 @@ contains
                             if (viscous) then
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, num_fluids
-                                    alpha_L(i) = qL_prim_rsx_vf(j, k, l, eqn_idx%adv%beg + i - 1)
-                                    alpha_R(i) = qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
+                                    alpha_L(i) = qL_prim_rs_vf(j, k, l, eqn_idx%adv%beg + i - 1)
+                                    alpha_R(i) = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%adv%beg + i - 1)
                                 end do
                                 call s_compute_interface_reynolds(alpha_L, Re_L)
                                 call s_compute_interface_reynolds(alpha_R, Re_R)
@@ -548,27 +550,27 @@ contains
                                     ! A reacting mixture's viscosity is its transport model's, at each face state's T and Y
                                     $:GPU_LOOP(parallelism='[seq]')
                                     do i = 1, num_species
-                                        Ys_L(i) = qL_prim_rsx_vf(j, k, l, eqn_idx%species%beg + i - 1)
-                                        Ys_R(i) = qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%species%beg + i - 1)
+                                        Ys_L(i) = qL_prim_rs_vf(j, k, l, eqn_idx%species%beg + i - 1)
+                                        Ys_R(i) = qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%species%beg + i - 1)
                                     end do
                                     call get_mixture_molecular_weight(Ys_L, mol_weight)
-                                    T_L = qL_prim_rsx_vf(j, k, l, eqn_idx%E)*mol_weight/(gas_constant*qL_prim_rsx_vf(j, k, l, 1))
+                                    T_L = qL_prim_rs_vf(j, k, l, eqn_idx%E)*mol_weight/(gas_constant*qL_prim_rs_vf(j, k, l, 1))
                                     call get_mixture_molecular_weight(Ys_R, mol_weight)
-                                    T_R = qR_prim_rsx_vf(${SF(' + 1')}$, &
-                                                         & eqn_idx%E)*mol_weight/(gas_constant*qR_prim_rsx_vf(${SF(' + 1')}$, 1))
+                                    T_R = qR_prim_rs_vf(${SF(' + 1')}$, &
+                                                        & eqn_idx%E)*mol_weight/(gas_constant*qR_prim_rs_vf(${SF(' + 1')}$, 1))
                                     call compute_viscosity_and_inversion(T_L, Ys_L, T_R, Ys_R, Re_L(1), Re_R(1))
                                 #:endif
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, 2
-                                    Re_avg_rsx_vf(j, k, l, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
+                                    Re_avg_rs_vf(j, k, l, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
                                 end do
                             end if
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, num_vels
-                                vel_src_rsx_vf(j, k, l, i) = 0.5_wp*(qL_prim_rsx_vf(j, k, l, &
-                                               & eqn_idx%mom%beg + i - 1) + qR_prim_rsx_vf(${SF(' + 1')}$, eqn_idx%mom%beg + i - 1))
+                                vel_src_rs_vf(j, k, l, i) = 0.5_wp*(qL_prim_rs_vf(j, k, l, &
+                                              & eqn_idx%mom%beg + i - 1) + qR_prim_rs_vf(${SF(' + 1')}$, eqn_idx%mom%beg + i - 1))
                             end do
-                            if (surface_tension) flux_src_rsx_vf(j, k, l, eqn_idx%adv%beg) = u_face(j, k, l, ${NORM_DIR}$)
+                            if (surface_tension) flux_src_rs_vf(j, k, l, eqn_idx%adv%beg) = u_face(j, k, l, ${NORM_DIR}$)
                         end do
                     end do
                 end do
@@ -643,15 +645,14 @@ contains
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
-                            e_rate = (flux_src_rsx_vf(${SF(' - 1')}$, eqn_idx%E) - flux_src_rsx_vf(j, k, l, &
+                            e_rate = (flux_src_rs_vf(${SF(' - 1')}$, eqn_idx%E) - flux_src_rs_vf(j, k, l, &
                                       & eqn_idx%E))/d${XYZ}$(${SV}$)
                             y_rate = 0._wp
                             #:if chemistry
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = 1, num_species
-                                    y_rate(i) = (flux_src_rsx_vf(${SF(' - 1')}$, &
-                                           & eqn_idx%species%beg + i - 1) - flux_src_rsx_vf(j, k, l, &
-                                           & eqn_idx%species%beg + i - 1))/d${XYZ}$(${SV}$)
+                                    y_rate(i) = (flux_src_rs_vf(${SF(' - 1')}$, eqn_idx%species%beg + i - 1) - flux_src_rs_vf(j, &
+                                           & k, l, eqn_idx%species%beg + i - 1))/d${XYZ}$(${SV}$)
                                 end do
                             #:endif
                             p_rate(j, k, l) = p_rate(j, k, l) + f_pressure_rate(q_prim_vf, j, k, l, e_rate, y_rate)
@@ -694,8 +695,8 @@ contains
     end subroutine s_projection_rates
 
     #:if chemistry
-        !> Ideal-gas mixture of partial densities rho_Y at pressure pres: density, mass fractions, gas constant, temperature and
-        !! cv. The projection's Gamma and bulk modulus are cv/R and (1 + R/cv) p
+        !> Ideal-gas mixture of partial densities rho_Y at pressure pres: density, mass fractions, gas constant, temperature and cv.
+        !! The projection's Gamma and bulk modulus are cv/R and (1 + R/cv) p
         subroutine s_chem_mixture(rho_Y, pres, rho, Ys, R_mix, T, cv)
 
             $:GPU_ROUTINE(function_name='s_chem_mixture', parallelism='[seq]', cray_inline=True)
@@ -1205,9 +1206,8 @@ contains
                                 u_f = u_face(j, k, l, ${NORM_DIR}$)
                                 ! The correction
                                 if (mom) u_f = u_f - f_open_face(j, k, l, ${SF(' + 1')}$)*f_face_dvel_p(rhostar(j, k, l), &
-                                    & rhostar(${SF(' + 1')}$), &
-                                    & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), real(p_solved(j, k, l), wp), &
-                                    & real(p_solved(${SF(' + 1')}$), wp), tau)
+                                    & rhostar(${SF(' + 1')}$), 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), real(p_solved(j, &
+                                    & k, l), wp), real(p_solved(${SF(' + 1')}$), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) u_f = 0._wp
                                 du_face = u_f - u0_face(j, k, l, ${NORM_DIR}$)
                                 lag_div_q = lag_div_q + du_face*real(merge(q_cons_vf(q_idx)%sf(j, k, l), &
@@ -1217,9 +1217,8 @@ contains
                                 ! Low face: between the previous cell and this one
                                 u_f = u_face(${SF(' - 1')}$, ${NORM_DIR}$)
                                 if (mom) u_f = u_f - f_open_face(${SF(' - 1')}$, j, k, l)*f_face_dvel_p(rhostar(${SF(' - 1')}$), &
-                                    & rhostar(j, k, l), &
-                                    & 0.5_wp*(d${XYZ}$(${SV}$ - 1) + d${XYZ}$(${SV}$)), real(p_solved(${SF(' - 1')}$), wp), &
-                                    & real(p_solved(j, k, l), wp), tau)
+                                    & rhostar(j, k, l), 0.5_wp*(d${XYZ}$(${SV}$ - 1) + d${XYZ}$(${SV}$)), &
+                                    & real(p_solved(${SF(' - 1')}$), wp), real(p_solved(j, k, l), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, ${SF(' - 1')}$))) u_f = 0._wp
                                 du_face = u_f - u0_face(${SF(' - 1')}$, ${NORM_DIR}$)
                                 lag_div_q = lag_div_q - du_face*real(merge(q_cons_vf(q_idx)%sf(${SF(' - 1')}$), &

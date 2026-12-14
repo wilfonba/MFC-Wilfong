@@ -13,10 +13,10 @@ module m_amr_state
     use m_derived_types  ! scalar_field, t_box, int_bounds_info
     use m_global_parameters
     use m_amr_restart_io, only: s_amr_subdivide_cb
-    use m_constants, only: mapCells, eos_mie_gruneisen
+    use m_constants, only: mapCells, eos_mie_gruneisen, dflt_T_guess
     use m_mpi_proxy, only: s_mpi_abort
     use m_mpi_common, only: s_mpi_allreduce_array_max
-    use m_amr_registers, only: s_amr_parent_foot
+    use m_amr_registers, only: s_amr_parent_foot, f_amr_cyl_g, f_amr_cyl_child_xi
     use m_bubbles_EL, only: s_lag_cloud_bbox_local
     use m_particles_EL, only: s_lag_particle_bbox_local
     use m_euler_lagrange, only: lag_amr_on
@@ -92,17 +92,19 @@ module m_amr_state
     integer              :: amr_num_seam_pairs, amr_seam_pairs_nblk
     logical              :: amr_seam_pairs_dirty
     ! amr_mesh_epoch lives in m_global_parameters (m_amr_registers keys on it and cannot use m_amr)
-    !> Tag base of the clusterer's narrow-node reductions, above the per-box tag space [1..amr_max_blocks]; checked against
-    !! MPI_TAG_UB at init.
-    integer :: amr_tag_narrow = 0
-    !> Keyed wave tags: amr_tag_base + band*65536 + gen*4096 + seq, checked against MPI_TAG_UB. gen (mod 16) bumps per wave entry on
-    !! every rank; seq is the message's index in the pair's canonically ordered transfer list (block id, dim, lo before hi), so
-    !! matching is independent of posting order.
+    !> Tag base of the clusterer's narrow-node reductions (+ epoch mod 50). Fixed, above MFC's halo and IB tags (checked at init).
+    integer, parameter :: amr_tag_narrow = 16384
+    !> Keyed wave tags: amr_tag_base + band*amr_tag_ngen*4096 + gen*4096 + seq. gen (mod amr_tag_ngen) bumps per wave entry on every
+    !! rank; seq is the message's index in the pair's canonically ordered transfer list (block id, dim, lo before hi), so matching
+    !! is independent of posting order.
     integer, parameter :: amr_band_reflux = 0, amr_band_freg = 1, amr_band_parent_fill = 2, amr_band_stage_fill = 3, &
         & amr_band_migrate = 4, amr_band_seam = 5, amr_band_restrict_l1 = 6, amr_band_restrict_parent = 7
-    integer, parameter   :: amr_n_bands = 8
-    integer              :: amr_tag_base = 0
-    integer              :: amr_tag_gen(0:amr_n_bands - 1) = 0
+    integer, parameter :: amr_n_bands = 8
+    integer, parameter :: amr_tag_base = 65536
+    integer            :: amr_tag_gen(0:amr_n_bands - 1) = 0
+    !> Generations per band: 16, or fewer when MPI_TAG_UB is smaller (2**18 - 1 on Aurora's MPICH); MPI's non-overtaking order
+    !! already separates successive waves, so the generation is only a guard
+    integer              :: amr_tag_ngen = 16
     integer, allocatable :: amr_tsq(:,:)      !< (0:np-1, dir) in-wave per-peer seq counters; touched-reset
     integer, allocatable :: amr_tsq_tch(:,:)  !< touched peers per dir, so the reset is O(active peers), not O(P)
     integer              :: amr_n_tsq(2) = 0
@@ -123,7 +125,7 @@ module m_amr_state
     integer              :: amr_n_l1r = 0
     integer, allocatable :: amr_fch_blk(:)  !< foreign children of my owned parents (level >= 2, powner == me, cowner /= me)
     integer              :: amr_n_fch = 0
-    integer, allocatable :: amr_own_blk(:)  !< blocks this rank intersects (amr_owns_all, the multi-owner notion, all levels)
+    integer, allocatable :: amr_own_blk(:)  !< blocks this rank owns (all levels)
     integer              :: amr_n_own = 0
     !> cached f_amr_parent_block (0 for level <= 1), avoiding an O(global blocks) scan per block per stage
     integer, allocatable :: amr_parent_blk(:)
@@ -141,7 +143,16 @@ module m_amr_state
     !! list their blocks in amr_fw_rblk.
     real(wp), allocatable :: amr_fw_sq(:), amr_fw_rq(:), amr_sw_sq(:), amr_sw_rq(:)
     real(wp), allocatable :: amr_rf_sq(:), amr_rf_rq(:)  !< device-resident pools of the packed reflux-faces wave
-    integer, allocatable  :: amr_fw_rblk(:)
+    !> Regrid migration send/receive pools, kept across regrids like the pools above
+    real(wp), allocatable :: amr_mig_sq(:), amr_mig_rq(:)
+    !> Device pools replaced on growth. Cray MPICH caches GPU IPC handles of buffers it has sent by device address, so a pool freed
+    !! during the run can leave a stale handle and a later transfer faults; they are freed at finalize.
+    type t_amr_retired
+        real(wp), allocatable :: a(:)
+    end type t_amr_retired
+    type(t_amr_retired)  :: amr_retired(64)
+    integer              :: amr_n_retired = 0
+    integer, allocatable :: amr_fw_rblk(:)
     !> Device-resident wire pools: with rdma_mpi MPI sends/receives them by device address, and the step-path kernels find them
     !! present, so slices do not cross PCIe per wave.
     logical :: amr_fw_dev = .false.
@@ -164,14 +175,15 @@ module m_amr_state
     integer :: amr_maxc_fit(3) = 1
 
     !> Swap contract (s_amr_swap_to_fine / s_amr_restore_coarse): the fine advance swaps these coarse globals to the block's values
-    !! and restores after: m/n/p, idwint/idwbuff, the nine coordinate arrays (sw_x_cb..sw_dz); WENO/hypoelastic/IGR spacing
-    !! coefficients are recomputed instead. Any new module-level state derived from m/n/p/idwint/idwbuff/coords that a kernel reads
-    !! on the fine grid must be swapped here or refreshed per fine call, including its device copy (a stale device copy reads out of
-    !! range under CCE OpenACC; cv_int is refreshed by a per-call GPU_UPDATE in s_compute_rhs). amr_swap_depth makes the swap
-    !! re-entrant and guards an unpaired restore.
+    !! and restores after: m/n/p, idwint/idwbuff, the nine coordinate arrays (sw_x_cb..sw_dz) and the six face codes bc_x..bc_z;
+    !! WENO/hypoelastic/IGR spacing coefficients are recomputed instead. Any new module-level state derived from
+    !! m/n/p/idwint/idwbuff/coords that a kernel reads on the fine grid must be swapped here or refreshed per fine call, including
+    !! its device copy (a stale device copy reads out of range under CCE OpenACC; cv_int is refreshed by a per-call GPU_UPDATE in
+    !! s_compute_rhs). amr_swap_depth makes the swap re-entrant and guards an unpaired restore.
     !> Saved coarse-level global state for swap/restore
     integer               :: sw_m, sw_n, sw_p
     type(int_bounds_info) :: sw_idwint(3), sw_idwbuff(3)
+    integer               :: sw_bc(3, 2)  !< the rank's face codes: a fine frame installs its block's own (s_amr_domain_frame)
 
     !> IGR sigma-state bounce: the fine solve reuses jac/jac_old at fine indices, so the coarse contents (jac_old is the Jacobi warm
     !! start) are saved here across the fine advance.
@@ -200,15 +212,25 @@ module m_amr_state
     !! the local coarse read bitwise. Sized to the largest block. amr_slab_tab: device-resident slab table for the shell/ghost
     !! kernels, rows lo(1:3),hi(1:3),soff,scnt over <= 6 slabs, refreshed by one GPU_UPDATE per launch.
     integer, allocatable            :: amr_slab_tab(:,:)
-    integer                         :: amr_slab_n = 0  !< rows queued in amr_slab_tab (s_amr_slab_add)
-    integer                         :: amr_cg_np = 1  !< patches amr_cg holds, stacked along dim 3 (s_amr_cg_reserve)
-    integer                         :: amr_cg_nuse = 0  !< patches the level-1 pool gather filled (s_amr_l1_pool_gather)
-    integer, allocatable            :: amr_cg_pz(:)  !< dim-3 offset of each owned level-1 box's patch in the pool
+    integer                         :: amr_slab_n = 0    !< rows queued in amr_slab_tab (s_amr_slab_add)
+    integer                         :: amr_cg_np = 1     !< patches amr_cg holds, stacked along dim 3 (s_amr_cg_reserve)
+    integer                         :: amr_cg_nuse = 0   !< patches the level-1 pool gather filled (s_amr_l1_pool_gather)
+    integer, allocatable            :: amr_cg_pz(:)      !< dim-3 offset of each owned level-1 box's patch in the pool
     type(scalar_field), allocatable :: amr_cg(:)
     integer                         :: amr_cpat_mar = 0  !< coarse-cell stencil reach (f_amr_cpat_mar)
-    integer                         :: amr_cpat_hi(3) = 0  !< amr_cg upper local bounds per dim (0 in collapsed dims)
-    integer                         :: amr_cpat_off(3) = 0  !< global coarse index of amr_cg local cell 0 (region_lo - amr_cpat_mar)
-    integer                         :: amr_wcur = 1  !< consume cursor into the open fill wave's receive transfers (box-major)
+    !> Domain faces a block may rest on: (d, 1) low, (d, 2) high hold the face's BC code (reflective or ghost extrapolation), 0
+    !! where a block must stay buff_size inside (s_amr_init_domain_faces)
+    integer :: amr_dom_bc(3, 2) = 0
+    !> A Dirichlet (bc = -17) face's coarse conserved ghost data over the whole face, (variable, transverse indices, side): the
+    !! conserved state of its boundary data at rest, with the velocity (not the momentum) in the momentum slots, so the ghost fill
+    !! applies the face's velocity ramp (AMR_BC_GHOST). Built by s_amr_init_dirichlet.
+    real(wp), allocatable, dimension(:,:,:,:) :: amr_dcx, amr_dcy, amr_dcz
+    $:GPU_DECLARE(create='[amr_dcx, amr_dcy, amr_dcz]')
+    !> This rank's own face codes (bc_x..bc_z at init), read where the coarse grid's faces matter whatever frame is installed
+    integer :: amr_rank_bc(3, 2) = 0
+    integer :: amr_cpat_hi(3) = 0   !< amr_cg upper local bounds per dim (0 in collapsed dims)
+    integer :: amr_cpat_off(3) = 0  !< global coarse index of amr_cg local cell 0 (region_lo - amr_cpat_mar)
+    integer :: amr_wcur = 1         !< consume cursor into the open fill wave's receive transfers (box-major)
 
     !> Subcycling patch cache: the pooled level-1 patches (amr_cg, amr_cg_nuse patches) at the step start (time level 0) then the
     !! step end (1), each flat with g1 fastest, then g2, g3, variable.
@@ -261,6 +283,29 @@ contains
 
     end subroutine s_amr_patch_box
 
+    !> A domain face of this code may hold a block resting on it (s_amr_init_domain_faces): the fine advance fills the block's
+    !! ghosts there with the solver's own fill, and AMR_BC_GHOST the coarse conserved ghosts past it.
+    pure logical function f_amr_open_code(code)
+
+        integer, intent(in) :: code
+
+        ! reflective, ghost extrapolation, Riemann extrapolation, slip and no-slip walls, Dirichlet, and the characteristic codes
+
+        f_amr_open_code = any(code == [BC_REFLECTIVE, BC_GHOST_EXTRAP, BC_RIEMANN_EXTRAP, BC_SLIP_WALL, BC_NO_SLIP_WALL, &
+                              & BC_DIRICHLET]) .or. (code <= BC_CHAR_SLIP_WALL .and. code >= BC_CHAR_SUP_OUTFLOW)
+
+    end function f_amr_open_code
+
+    !> Block k rests on a domain face it may touch (amr_dom_bc): its ghosts there are filled from its own cells.
+    pure logical function f_amr_on_open_face(k) result(on)
+
+        integer, intent(in) :: k
+
+        on = any(amr_dom_bc(:,1) /= 0 .and. amr_region_lo_all(:,k) == 0) .or. any(amr_dom_bc(:,2) /= 0 .and. amr_region_hi_all(:, &
+                 & k) == [m_glb, n_glb, p_glb])
+
+    end function f_amr_on_open_face
+
     !> How many parent cells inside a child's footprint the ghost prolongation reads: 1 for limited linear, 2 for the quartic.
     pure integer function f_amr_prolong_reach()
 
@@ -274,6 +319,16 @@ contains
         f_amr_cpat_mar = (buff_size + amr_ref_ratio - 1)/amr_ref_ratio + f_amr_prolong_reach()
 
     end function f_amr_cpat_mar
+
+    !> Tag padding of a level-lev block: amr_buf plus one nesting margin per finer level, so each descendant's clamp into its
+    !! parent's window still leaves it a full amr_buf around its tags.
+    pure integer function f_amr_level_pad(lev)
+
+        integer, intent(in) :: lev
+
+        f_amr_level_pad = amr_buf + max(0, amr_max_level - lev)*amr_cpat_mar
+
+    end function f_amr_level_pad
 
     !> Core [clo, chi] of the patch box that the ghost fill never reads, so the fill waves ship only the shell around it.
     pure subroutine s_amr_patch_core(k, clo, chi)
@@ -523,6 +578,66 @@ contains
 
     end function f_amr_lin
 
+    !> 3D cylindrical: one component of the (r, theta) momentum pair of a cell at the angle ang from a reference cell, mapped to the
+    !! reference cell's basis. second = .false. returns the r component, .true. the theta component. The (r, theta) basis turns with
+    !! theta, so the components of one vector differ between a cell and its azimuthal neighbours, and between a parent and its
+    !! children. The map is I + tan(ang/2) J, with J a quarter turn: a turn by ang/2 over cos(ang/2), not the turn by ang. With it,
+    !! a pair that is the same around the ring (axisymmetric flow) maps to v + tan(ang/2) J v and a uniform vector maps to u -
+    !! tan(ang/2) J u: both are a constant plus tan(ang/2) times a constant. The coarse-fine transfers are exact for such data, so
+    !! they keep an axisymmetric flow and a uniform flow across the axis, and the children's maps average to the parent.
+    pure real(wp) function f_amr_cyl3_turn(vr, vt, ang, second) result(v)
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in) :: vr, vt, ang
+        logical, intent(in)  :: second
+
+        if (second) then
+            v = vt + tan(0.5_wp*ang)*vr
+        else
+            v = vr - tan(0.5_wp*ang)*vt
+        end if
+
+    end function f_amr_cyl3_turn
+
+    !> Inverse of f_amr_cyl3_turn: a pair given in the reference cell's basis, as the pair of the cell at the angle ang from it.
+    pure real(wp) function f_amr_cyl3_unturn(vr, vt, ang, second) result(v)
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in) :: vr, vt, ang
+        logical, intent(in)  :: second
+        real(wp)             :: t
+
+        t = tan(0.5_wp*ang)
+        if (second) then
+            v = (vt - t*vr)/(1._wp + t*t)
+        else
+            v = (vr + t*vt)/(1._wp + t*t)
+        end if
+
+    end function f_amr_cyl3_unturn
+
+    !> 3D cylindrical, limited-linear prolongation: what to add to one component of a child's (r, theta) momentum pair after the
+    !! pair was interpolated component by component as any other variable. (rm, tm), (r0, t0), (rp, tp) are the pair of the parent's
+    !! lower neighbour in theta, of the parent and of its upper neighbour, xiz is the child's offset in theta and dth the parent's
+    !! width. The theta slope of the components is taken out and replaced by that of the mapped pair (f_amr_cyl3_turn), mapped to
+    !! the child's basis. The mapped pair of an axisymmetric pair and of a uniform vector is linear in tan(k dth/2), not in k, so
+    !! its slope is evaluated at tan(xiz dth/2)/tan(dth/2). Both fields then come out exact, the x and r slopes stay as
+    !! interpolated, and the corrections of the two children in theta, mapped to the parent's basis, average to zero.
+    pure real(wp) function f_amr_cyl3_lin_fix(rm, r0, rp, tm, t0, tp, xiz, dth, second) result(v)
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in) :: rm, r0, rp, tm, t0, tp, xiz, dth
+        logical, intent(in)  :: second
+        real(wp)             :: xil, cr, ct
+
+        xil = tan(0.5_wp*xiz*dth)/tan(0.5_wp*dth)
+        cr = r0 + minmod(f_amr_cyl3_turn(rp, tp, dth, .false.) - r0, r0 - f_amr_cyl3_turn(rm, tm, -dth, .false.))*xil
+        ct = t0 + minmod(f_amr_cyl3_turn(rp, tp, dth, .true.) - t0, t0 - f_amr_cyl3_turn(rm, tm, -dth, .true.))*xil
+        if (second) then
+            v = f_amr_cyl3_unturn(cr, ct, xiz*dth, .true.) - (t0 + minmod(tp - t0, t0 - tm)*xiz)
+        else
+            v = f_amr_cyl3_unturn(cr, ct, xiz*dth, .false.) - (r0 + minmod(rp - r0, r0 - rm)*xiz)
+        end if
+
+    end function f_amr_cyl3_lin_fix
+
     !> Admissible fine cell: positive density and (except model 4) positive internal energy; a NaN state is inadmissible.
     pure logical function f_amr_cons_ok(fi, fj, fk, loc) result(ok)
 
@@ -552,11 +667,12 @@ contains
     !! smooth extremum in the next cell needs c/8 for halves and 5c/32 for quarters (without it the fill is second order there) and
     !! has a ratio near one; at the foot of a steep front c is as large as q(0) and the ratio is small; at an under- or overshoot
     !! beside a front the differences change sign and the quartic's slope is the front's, not the cell's. All children are tested so
-    !! siblings share one reconstruction (their mean stays q(0)).
+    !! siblings share one reconstruction (their mean stays q(0)). The sign tests see differences within round-off of the stencil's
+    !! magnitude as zero: otherwise a plateau's round-off noise picks the branch, and the fill jumps by up to c.
     pure real(wp) function f_amr_quartic_child(q, xi) result(v)
         $:GPU_ROUTINE(parallelism='[seq]')
         real(wp), intent(in) :: q(-2:2), xi
-        real(wp)             :: c, a, b, d, dl, dc, dr, lo, hi, o1, o3, e, vlo, vhi, dv
+        real(wp)             :: c, a, b, d, dl, dc, dr, lo, hi, o1, o3, e, vlo, vhi, dv, t, sl, sc, sr
 
         a = q(1) - q(0); b = q(0) - q(-1)
         dl = q(-2) - 2._wp*q(-1) + q(0); dc = a - b; dr = q(0) - 2._wp*q(1) + q(2)
@@ -571,8 +687,12 @@ contains
             dv = merge(sign(1._wp, xi)*o1 + e, sign(1._wp, xi)*o3 - e, nint(8._wp*abs(xi)) == 1)
         end if
         lo = min(q(-1), q(0), q(1)); hi = max(q(-1), q(0), q(1))
+        t = 1.e-12_wp*max(abs(q(-2)), abs(q(-1)), abs(q(0)), abs(q(1)), abs(q(2)))
+        sl = merge(0._wp, dl, abs(dl) <= t); sc = merge(0._wp, dc, abs(dc) <= t); sr = merge(0._wp, dr, abs(dr) <= t)
+        if (abs(a) <= t) a = 0._wp
+        if (abs(b) <= t) b = 0._wp
         c = 0._wp
-        if (dl*dc > 0._wp .and. dc*dr > 0._wp) then
+        if (sl*sc > 0._wp .and. sc*sr > 0._wp) then
             c = min(abs(dl), abs(dc), abs(dr))
             if (a*b > 0._wp) c = min(0.25_wp*c*c/max(abs(dl), abs(dc), abs(dr)), max(lo, 0._wp, -hi))
         end if
@@ -585,6 +705,29 @@ contains
         end if
 
     end function f_amr_quartic_child
+
+    !> Axisymmetric radial pass of the quartic fill: child b of global row j (level ratio rl) from the volume averages q(-2:2) of
+    !! rows j-2..j+2. Where those rows are equal-width (above the axis cell's descendants), r*q is quartic-filled as plain averages
+    !! and divided by the child's centroid radius, so the children's r dr-weighted mean is q(0) and a uniform state stays exact;
+    !! nearer the axis, minmod-limited linear about the parent's volume centroid (f_amr_cyl_child_xi).
+    pure real(wp) function f_amr_cyl_quartic_child(q, j, b, rr, rl) result(v)
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in) :: q(-2:2)
+        integer, intent(in)  :: j, b, rr, rl
+        real(wp)             :: w(-2:2), off
+        integer              :: k
+
+        off = real(b, wp) - 0.5_wp*real(rr - 1, wp)
+        if (j - 2 >= rl) then
+            do k = -2, 2
+                w(k) = q(k)*f_amr_cyl_g(j + k, rl)
+            end do
+            v = real(rr, wp)*f_amr_quartic_child(w, off/real(rr, wp))/(real(rr, wp)*f_amr_cyl_g(j, rl) + off)
+        else
+            v = q(0) + minmod(q(1) - q(0), q(0) - q(-1))*f_amr_cyl_child_xi(j, b, rr, rl)
+        end if
+
+    end function f_amr_cyl_quartic_child
 
     !> Point fs(i) at column c = i - sys_size of the pb/mv pair (pb(:,:,:,q,b) for c <= nnode*nb, then mv's), lower bounds lo.
     impure subroutine s_amr_view_pbmv(fs, i, pb, mv, lo)
@@ -667,9 +810,12 @@ contains
             @:ACC_SETUP_SFs(amr_scr_prim(i))
             @:ACC_SETUP_SFs(amr_scr_rhs(i))
         end do
-        if (mean_temp_wall > 0._wp) then
+        ! also the wall columns' (chemistry diffusion with ib), whose time-step limit converts from it as the first guess
+        if (mean_temp_wall > 0._wp .or. (ib .and. chemistry .and. chem_params%diffusion)) then
             @:ALLOCATE(amr_T_blk%sf(mbuf_lo(1):mbuf_hi(1), mbuf_lo(2):mbuf_hi(2), mbuf_lo(3):mbuf_hi(3)))
             @:ACC_SETUP_SFs(amr_T_blk)
+            amr_T_blk%sf = dflt_T_guess
+            $:GPU_UPDATE(device='[amr_T_blk%sf]')
         end if
         if (ib .or. synthetic_turbulence .or. mean_temp_wall > 0._wp) then
             allocate (tmp_p(1:sys_size)); call move_alloc(tmp_p, amr_scr_prim_blk)
@@ -727,8 +873,8 @@ contains
 
     end subroutine s_amr_size_rows
 
-    !> Wire pools, preserving on grow. dev keeps the pool device-resident across (re)allocation: the old image is deleted from the
-    !! device before it is freed and the new one created after; contents never survive a wave, so nothing is copied.
+    !> Wire pools, growing by doubling. dev keeps the pool device-resident: the old one is retired (kept allocated and mapped until
+    !! finalize, see amr_retired) and the new one created; contents never survive a wave, so nothing is copied.
     impure subroutine s_amr_size_real(a, n, dev)
 
         real(wp), allocatable, intent(inout) :: a(:)
@@ -745,16 +891,31 @@ contains
         end if
         if (size(a) >= n) return
         if (dev) then
-            $:GPU_EXIT_DATA(delete='[a]')
+            amr_n_retired = amr_n_retired + 1
+            if (amr_n_retired > size(amr_retired)) call s_mpi_abort('amr: more device wire-pool growths than amr_retired holds')
+            call move_alloc(a, amr_retired(amr_n_retired)%a)
+            allocate (a(max(n, 2*size(amr_retired(amr_n_retired)%a))))
+            $:GPU_ENTER_DATA(create='[a]')
+            return
         end if
         call move_alloc(a, tmp)
         allocate (a(max(n, 2*size(tmp))))
         a(1:size(tmp)) = tmp
-        if (dev) then
-            $:GPU_ENTER_DATA(create='[a]')
-        end if
 
     end subroutine s_amr_size_real
+
+    !> Free the retired device wire pools (finalize only: no transfer can reach them after this).
+    impure subroutine s_amr_free_retired()
+
+        integer :: i
+
+        do i = 1, amr_n_retired
+            $:GPU_EXIT_DATA(delete='[amr_retired(i)%a]')
+            deallocate (amr_retired(i)%a)
+        end do
+        amr_n_retired = 0
+
+    end subroutine s_amr_free_retired
 
     !> Bytes of one block's column of the flat store (one field family): the mbuf extents (interior plus ghost layers) x sys_size at
     !! the store's precision.

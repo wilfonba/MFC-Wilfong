@@ -17,6 +17,7 @@ module m_amr_distribution
     use m_derived_types  ! scalar_field, t_box, int_bounds_info
     use m_box, only: f_morton
     use m_global_parameters
+    use m_amr_cyl, only: amr_cyl3
     use m_constants, only: K_ib
     use m_mpi_proxy, only: s_mpi_abort
     use m_ibm, only: ib_markers
@@ -353,7 +354,8 @@ contains
         amr_nest_seam = .false.
         amr_child_ptr(0:amr_num_blocks) = 0
         do b = 1, amr_num_blocks
-            if (amr_owns_all(b)) then
+            ! the committed owner: amr_owns_all(b) is set per slot during the rebuild, so it can still be stale here
+            if (amr_block_owner(b) == proc_rank) then
                 amr_n_own = amr_n_own + 1
                 amr_own_blk(amr_n_own) = b
             end if
@@ -452,8 +454,8 @@ contains
         integer, intent(inout)      :: own(na)
         real(wp), parameter         :: place_tol = 0.05_wp
         real(wp), allocatable       :: vol(:), load(:)
-        integer, allocatable        :: rk(:), ord(:)
-        integer                     :: a, b, j, r, m, nr, pass
+        integer, allocatable        :: rk(:), ord(:), pos(:), rbeg(:), rfill(:), rlist(:), inc(:), inxt(:), cand(:)
+        integer                     :: a, b, c, i, j, r, m, nr, nc, t, pass
         real(wp)                    :: cap
 
         allocate (vol(0:num_procs - 1), load(0:num_procs - 1), rk(num_procs), ord(na))
@@ -470,11 +472,44 @@ contains
 
         cap = (1._wp + place_tol)*sum(load)/real(num_procs, wp)
         call s_amr_sort_by_key(key, na, ord)
+        allocate (pos(na), rbeg(0:num_procs), rfill(0:num_procs - 1), rlist(na), inc(0:num_procs - 1), inxt(na), cand(na))
+        do b = 1, na
+            pos(ord(b)) = b
+        end do
         do pass = 1, 2  ! 1: to a coarse neighbour, 2: anywhere
+            ! An overloaded rank sheds its blocks highest key first. Its candidates are its blocks at the pass start (rlist, built
+            ! in descending key order) plus those moved to it during the pass (chained from inc), so it scans its own blocks, not
+            ! every block (O(P N) over the ranks).
+            rbeg = 0
+            do a = 1, na
+                rbeg(own(a) + 1) = rbeg(own(a) + 1) + 1
+            end do
+            do r = 1, num_procs
+                rbeg(r) = rbeg(r) + rbeg(r - 1)
+            end do
+            rfill = rbeg(0:num_procs - 1)
+            do b = na, 1, -1
+                r = own(ord(b)); rfill(r) = rfill(r) + 1; rlist(rfill(r)) = b
+            end do
+            inc = 0
             do r = 0, num_procs - 1
-                do b = na, 1, -1
+                if (load(r) <= cap) cycle
+                nc = rbeg(r + 1) - rbeg(r); cand(1:nc) = rlist(rbeg(r) + 1:rbeg(r + 1))
+                a = inc(r)
+                do while (a /= 0)
+                    nc = nc + 1; cand(nc) = pos(a); a = inxt(a)
+                end do
+                do i = 2, nc  ! insertion sort, descending: the chained arrivals are few
+                    t = cand(i); j = i - 1
+                    do while (j >= 1)
+                        if (cand(j) >= t) exit
+                        cand(j + 1) = cand(j); j = j - 1
+                    end do
+                    cand(j + 1) = t
+                end do
+                do c = 1, nc
                     if (load(r) <= cap) exit
-                    a = ord(b)
+                    a = ord(cand(c))
                     if (own(a) /= r) cycle
                     if (pass == 1) then
                         call s_amr_place_overlap(aidx(a), 1, vol, rk, nr)
@@ -495,10 +530,11 @@ contains
                     ! a block heavier than the cap may land on a rank it alone fills; never a move that does not lower the max
                     if (load(m) + wt(a) > max(cap, wt(a)) .or. load(m) + wt(a) >= load(r)) cycle
                     own(a) = m; load(r) = load(r) - wt(a); load(m) = load(m) + wt(a)
+                    inxt(a) = inc(m); inc(m) = a
                 end do
             end do
         end do
-        deallocate (vol, load, rk, ord)
+        deallocate (vol, load, rk, ord, pos, rbeg, rfill, rlist, inc, inxt, cand)
 
     end subroutine s_amr_place_owner
 
@@ -543,6 +579,7 @@ contains
                 amr_block_owner(aidx(a)) = aown(a); amr_myblk_dirty = .true.
             end do
         end do
+        if (ib) call s_amr_pin_body_blocks()
 
         call s_amr_validate_owner()
         call s_amr_report_balance(wt, maxlev)
@@ -550,6 +587,63 @@ contains
         deallocate (aidx, aown, key, akey, wt, cost, awt)
 
     end subroutine s_amr_assign_block_owners
+
+    !> IB: a rank holds only the bodies within ib_neighborhood_radius hops of its subdomain, so an SFC owner far from a body would
+    !! draw its block without it. Give each block under a body to the rank whose coarse interior holds the body's centre, then abort
+    !! if an owner still lacks a body under one of its blocks.
+    impure subroutine s_amr_pin_body_blocks()
+
+        integer, parameter   :: UNSET = -1000000000
+        integer, allocatable :: bb(:,:), home(:)
+        logical, allocatable :: held(:)
+        integer              :: nbody, i, gid, k, r, c(3), ilo(3), ihi(3)
+
+#ifdef MFC_MPI
+        integer :: ierr
+#endif
+
+        nbody = max(num_gbl_ibs, num_ibs, 1)
+        allocate (bb(6, nbody), home(nbody), held(nbody))
+        bb = UNSET; home = -1; held = .false.
+        do i = 1, num_ibs
+            gid = patch_ib(i)%gbl_patch_id
+            if (gid < 1 .or. gid > nbody) gid = i
+            call s_amr_body_bbox(i, 0, bb(1:3,gid), bb(4:6,gid))
+            held(gid) = .true.
+        end do
+#ifdef MFC_MPI
+        call MPI_ALLREDUCE(MPI_IN_PLACE, bb, size(bb), MPI_INTEGER, MPI_MAX, MPI_COMM_WORLD, ierr)
+#endif
+        do gid = 1, nbody
+            if (bb(1, gid) <= UNSET) cycle
+            c = (bb(1:3,gid) + bb(4:6,gid))/2
+            do r = 0, num_procs - 1
+                call s_amr_rank_interior(r, ilo, ihi)
+                if (all(.not. amr_dim .or. (c >= ilo .and. c <= ihi))) then
+                    home(gid) = r; exit
+                end if
+            end do
+        end do
+        do k = 1, amr_num_blocks
+            do gid = 1, nbody
+                if (home(gid) < 0) cycle
+                if (.not. f_amr_boxes_overlap(amr_region_lo_all(:,k), amr_region_hi_all(:,k), bb(1:3,gid), bb(4:6,gid))) cycle
+                amr_block_owner(k) = home(gid); exit
+            end do
+        end do
+        do k = 1, amr_num_blocks
+            if (amr_block_owner(k) /= proc_rank) cycle
+            do gid = 1, nbody
+                if (home(gid) < 0) cycle
+                if (.not. f_amr_boxes_overlap(amr_region_lo_all(:,k), amr_region_hi_all(:,k), bb(1:3,gid), bb(4:6,gid))) cycle
+                if (.not. held(gid)) &
+                    & call s_mpi_abort('amr with ib: a block holds two bodies more than ib_neighborhood_radius rank hops ' &
+                    & // 'apart; raise ib_neighborhood_radius')
+            end do
+        end do
+        deallocate (bb, home, held)
+
+    end subroutine s_amr_pin_body_blocks
 
     !> Install a recorded owner table instead of recomputing it (restart at the writer's rank count): the cost weights read live
     !! state (body markers) that differs between the regrid before the write and the restart. Each level's cut is the running max
@@ -677,7 +771,7 @@ contains
         integer :: k
 
         do k = 1, amr_num_blocks
-            if (amr_place_owner) cycle  ! placed owners are not SFC-contiguous
+            if (amr_place_owner .or. ib) cycle  ! placed and body-pinned owners are not SFC-contiguous
             if (f_amr_owner(k) /= amr_block_owner(k)) &
                 & call s_mpi_abort('SFC cut-point owner disagrees with amr_block_owner - cut capture or search is wrong')
         end do
@@ -784,10 +878,12 @@ contains
         integer                 :: tc(3), cur(3), k, d, dd, ntl, s, minw, wmin
         integer(8)              :: n, tgt, nbest
         integer                 :: tc0(3)
-        logical                 :: have0
+        logical                 :: have0, tdim(3)
 
         tc = amr_maxc_fit
         if (amr_max_grid_size > 0 .or. num_procs == 1) return
+        ! the dims a tile may shrink in: not a 3D cylindrical block's azimuth, which it always spans
+        tdim = amr_dim; if (amr_cyl3) tdim(3) = .false.
         tgt = int(min(num_procs, amr_max_blocks), 8)
         wmin = (buff_size + amr_ref_ratio - 1)/amr_ref_ratio  ! narrowest tile, in coarse cells, the seam exchange supports
         cur = amr_maxc_fit; d = 0; nbest = 0_8; tc0 = amr_maxc_fit; have0 = .false.
@@ -816,13 +912,13 @@ contains
             ! master's choice, guards aside: the fallback when no size passes them
             if (.not. have0 .and. n <= int(amr_max_blocks, 8)) tc0 = cur
             if (n >= tgt) have0 = .true.
-            if (n > int(amr_max_blocks, 8) .or. all(.not. amr_dim .or. cur <= amr_rank_tile_min)) then
+            if (n > int(amr_max_blocks, 8) .or. all(.not. tdim .or. cur <= amr_rank_tile_min)) then
                 if (nbest == 0_8) tc = tc0
                 return
             end if
             do
                 d = mod(d, 3) + 1
-                if (amr_dim(d) .and. cur(d) > amr_rank_tile_min) exit
+                if (tdim(d) .and. cur(d) > amr_rank_tile_min) exit
             end do
             cur(d) = cur(d) - 1
         end do

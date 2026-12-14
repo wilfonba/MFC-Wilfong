@@ -39,7 +39,7 @@ module m_time_steppers
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
     use m_amr_stage, only: s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_split_fine, &
         & s_amr_igr_keep_sigma
-    use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_mass
+    use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_mass, f_amr_wall_column_dt
     use m_amr_state, only: amr_q0, amr_q0s
     use m_amr_registers, only: s_amr_set_rk_table
 
@@ -240,6 +240,13 @@ contains
                     q_prim_ts2(i)%vf(j)%sf = 0._wp
                 end do
                 @:ACC_SETUP_VFs(q_prim_ts2(i))
+            end do
+
+            ! The device copies from @:ALLOCATE are uninitialised (ACC_SETUP_VFs's copyin finds them present): push the zeros
+            do i = 1, num_probe_ts
+                do j = 1, sys_size
+                    $:GPU_UPDATE(device='[q_prim_ts1(i)%vf(j)%sf, q_prim_ts2(i)%vf(j)%sf]')
+                end do
             end do
         end if
 
@@ -638,11 +645,7 @@ contains
                 ! update the ghost fluid properties point values based on IB state
                 call s_ibm_correct_state(q_cons_ts(1)%vf, q_prim_vf, pb_ts(1)%sf, mv_ts(1)%sf, 0)
 
-                ! Wall columns advance once per step, from the first stage's RHS state, and set each stage's conduction temperature
-                if (ib_wall_col) then
-                    if (s == 1) call s_ibm_advance_wall_columns(q_cons_ts(1)%vf, q_prim_vf, q_T_sf, dt)
-                    call s_wall_column_tcond(q_cons_ts(1)%vf, q_prim_vf, q_T_sf)
-                end if
+                call s_ibm_wall_columns(q_cons_ts(1)%vf, q_prim_vf, q_T_sf, s)
             end if
 
             call s_stage_hooks_post_ib(q_cons_ts(1)%vf, 0)
@@ -681,6 +684,7 @@ contains
             ! join the sum, and their release is restricted into the covered cells.
             if (amr .and. ib_mass_relax > 0) call s_amr_ib_mass(.false., amr_q0)
             if (ib_exchange) call s_update_ib_temperatures(dt, q_cons_ts(1)%vf)
+            if (inj_ctl) call s_inj_port_control(dt)
             if (ib_mass_relax > 0) then
                 call s_conserve_ib_mass(q_cons_ts(1)%vf, .false.)
                 if (amr) call s_amr_ib_mass(.true., amr_q0)
@@ -771,9 +775,9 @@ contains
         real(wp)                                      :: dt_prev
         real(wp)                                      :: rho  !< Cell-avg. density
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
-            real(wp), dimension(3) :: vel               !< Cell-avg. velocity
-            real(wp), dimension(3) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
+            real(wp), dimension(num_dims_max)       :: vel               !< Cell-avg. velocity
+            real(wp), dimension(amd_num_fluids_max) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
         #:else
             real(wp), dimension(num_vels)   :: vel               !< Cell-avg. velocity
             real(wp), dimension(num_fluids) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
@@ -887,6 +891,10 @@ contains
                                 #:if ON_AMR
                                     rf = amr_cfl_rf(j, k, l)
                                     max_dt(1) = max_dt(1)/rf**pw1
+                                    ! 3D cylindrical: the fine rings' own azimuthal widths (a subcycled level also takes dt/rf)
+                                    if (grid_geometry == 3 .and. rf > 1._wp) then
+                                        max_dt(1) = cfl_target*f_amr_cyl3_fine_tlim(vel, c, j, k, l, rf)*rf**(1._wp - pw1)
+                                    end if
                                     max_dt(2) = max_dt(2)/rf**pw2
                                     max_dt(3) = max_dt(3)/rf**pw3
                                     max_dt(4) = max_dt(4)/rf**pw2
@@ -950,6 +958,7 @@ contains
         dt_candidates_loc(5) = coll_dt_local
         dt_candidates_loc(6) = huge(1.0_wp)
         if (ib_wall_col) dt_candidates_loc(6) = f_wall_column_dt(q_prim_vf, q_T_sf)
+        if (ib_wall_col .and. amr) dt_candidates_loc(6) = min(dt_candidates_loc(6), f_amr_wall_column_dt())
 
         if (num_procs == 1) then
             dt_candidates_glb = dt_candidates_loc
