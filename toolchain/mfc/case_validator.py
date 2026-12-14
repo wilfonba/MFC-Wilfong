@@ -299,7 +299,7 @@ PHYSICS_DOCS = {
         "title": "All-Mach Pressure Projection",
         "category": "Feature Compatibility",
         "explanation": (
-            "Five-equation (Allaire, model_eqns = 2) or six-equation (model_eqns = 3) model on a Cartesian grid. The six-equation "
+            "Five-equation (Allaire, model_eqns = 2) or six-equation (model_eqns = 3) model on a Cartesian grid, without amr. The six-equation "
             "pressure solve uses the frozen modulus sum(alpha_k K_k), or Wood's modulus with proj_woods_modulus, and rebuilds the "
             "phase energies from the solved pressure, so interface compression (int_comp) is allowed with it and relax is not. "
             "Walls, periodic, extrapolation (pressure outlets with pres_out) "
@@ -2337,6 +2337,7 @@ class CaseValidator:
             "proj_method with cfl_adap_dt/cfl_const_dt needs proj_max_acfl > 0 or a body force to bound dt for fluid at rest",
         )
         self.prohibit(self.get("cyl_coord", "F") == "T", "proj_method does not support cylindrical coordinates")
+        self.prohibit(self.get("amr", "F") == "T", "proj_method does not support amr")
         self.prohibit((self.get("low_Mach") or 0) != 0, "low_Mach corrects the HLLC Riemann solver, which proj_method does not use")
         for flag in [
             "igr",
