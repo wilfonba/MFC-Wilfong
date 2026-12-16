@@ -76,3 +76,6 @@ error and that the table above is a pure azimuthal measurement.
 
 Without both `1/r` factors (the one in `grid_spacing` and the one in `m_rhs.fpp`), the same `NP = 64` run gives a bulk L2 of 3.542e-01 and a ring-by-ring azimuthal
 ratio of 0.0088, 0.282, 1.063, 3.397 at those four radii. This ratio is exactly `r^2` and is independent of resolution.
+
+`PROJ=1` runs the case with the all-Mach pressure projection (`proj_method`). The bulk L2 error is 5.35e-04 at `NP = 32`
+and 1.338e-04 at `NP = 64`, and the azimuthal ratio is 0.99840 and 0.99960 at every radius.

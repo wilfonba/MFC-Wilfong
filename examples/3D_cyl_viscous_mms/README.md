@@ -26,3 +26,18 @@ exact value with `rho D = k/cp` from Cantera (in 2D
 `4 rho D + 2 r d(rho D)/dr`, since `rho D` follows the local composition), relative to the exact mean. This error includes the difference
 between Cantera's and MFC's transport fits. The species cases need a chemistry build (`h2o2.yaml`).
 Results: `docs/documentation/validation_coordinates.md`.
+
+`--proj` evaluates the same rates with the all-Mach pressure projection (`proj_method`). Its momentum rates are the
+viscous operator's, and converge at orders 1.4 to 2.0 (relative max-norm error, N = 32 and 64):
+
+| case | component | N = 32 | N = 64 |
+|------|-----------|--------|--------|
+| A3   | x         | 1.1e-3 | 2.7e-4 |
+| B3   | theta     | 1.5e-2 | 3.8e-3 |
+| C3   | x         | 8.8e-4 | 3.3e-4 |
+| C3   | r         | 1.3e-3 | 3.2e-4 |
+| C3   | theta     | 2.8e-3 | 7.9e-4 |
+| E2   | r         | 1.5e-3 | 5.3e-4 |
+
+The projection rebuilds the energy from the solved pressure, which takes no viscous heating, so its energy rows do not
+match the exact rates.

@@ -39,6 +39,8 @@ velocity \f$\sqrt{\sigma / (\rho_l R)}\f$, at 16, 32 and 64 cells per radius.
 <img src='laplace.png' height='MAX_HEIGHT'/>
 
 The pressure jump is within 0.5%, 0.2% and 0.2% of \f$2\sigma/R\f$. The spurious currents are largest in the gas beside the axis.
+`--model stress` runs the capillary stress tensor instead of the balanced-force model: at 12 cells per radius its jump is 3%
+high and its spurious currents in the gas reach 7 capillary velocities, against 0.9% and 0.9.
 
     ./mfc.sh run examples/2D_axisym_oscillating_bubble_projection/case.py -n 16 -- --eps 0 --periods 2
     python3 examples/2D_axisym_oscillating_bubble_projection/check_laplace.py examples/2D_axisym_oscillating_bubble_projection

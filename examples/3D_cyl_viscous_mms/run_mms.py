@@ -31,10 +31,10 @@ MFC = os.path.join(HERE, "..", "..", "mfc.sh")
 A, NX, R, DT, GAMP = 0.1, 26, 2.0, 1.0e-8, 1.0 / 0.4
 
 
-def run_one(case, N, visc, flags):
+def run_one(case, N, visc, flags, proj):
     rd = os.path.join(HERE, "runs", f"{case}_{N}_{visc}")
     os.makedirs(rd, exist_ok=True)
-    write_case(case, N, visc, rd)
+    write_case(case, N, visc, rd, proj)
     for t in ("pre_process", "simulation"):
         if t == "simulation":
             write_ic(case, N, rd)
@@ -43,8 +43,9 @@ def run_one(case, N, visc, flags):
             sys.exit(f"{t} failed in {rd}:\n{out.stdout[-4000:]}\n{out.stderr[-2000:]}")
 
 
-def write_case(case, N, visc, rd):
-    out = subprocess.run([sys.executable, os.path.join(HERE, "case.py"), "--case", case, "-N", str(N), "--viscous", visc], check=True, capture_output=True, text=True)
+def write_case(case, N, visc, rd, proj):
+    args = ["--case", case, "-N", str(N), "--viscous", visc] + (["--proj"] if proj else [])
+    out = subprocess.run([sys.executable, os.path.join(HERE, "case.py"), *args], check=True, capture_output=True, text=True)
     open(os.path.join(rd, "case.py"), "w").write(f"print({out.stdout.strip()!r})\n")
 
 
@@ -175,12 +176,13 @@ if __name__ == "__main__":
     p.add_argument("--case", default="A3", choices=[*RATES, "S2", "S3"])
     p.add_argument("-N", type=int, nargs="+", default=[32, 64, 128])
     p.add_argument("--no-run", action="store_true", help="only evaluate existing runs")
+    p.add_argument("--proj", action="store_true", help="all-Mach pressure projection; its energy takes no viscous heating, so read the momentum rows")
     a, flags = p.parse_known_args()
     flags = [f for f in flags if f != "--"]
     for N in a.N:
         if not a.no_run:
             for v in ("T", "F"):
-                run_one(a.case, N, v, flags)
+                run_one(a.case, N, v, flags, a.proj)
         if a.case.startswith("S"):
             c, cex = species_coefficient(a.case, N)
             print(f"{a.case} N={N}: rho Y_H2 rate, max |c - c_exact| / mean c_exact = {np.abs(c - cex).max() / cex.mean():.3e} (c mean {c.mean():.5e}, exact {cex.mean():.5e})")

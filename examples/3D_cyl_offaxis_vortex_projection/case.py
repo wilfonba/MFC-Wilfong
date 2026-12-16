@@ -10,6 +10,9 @@ solution is the initial state (README.md compares the run with it).
 
 rho = 1, peak swirl speed 1, a = 0.25, slip wall at r = 1 (where v < 1e-4). A stiffened gas with c = 1/Mach.
 
+--re RE adds viscosity, nu = (peak speed) a/RE. The vortex is then Taylor's decaying vortex, an exact solution of the
+Navier-Stokes equations: v(s, t) = Omega s (a/d)^4 exp(-s^2/d^2) with d^2 = a^2 + 4 nu t.
+
 --explicit runs the same flow with the explicit HLLC solver, for comparison.
 """
 
@@ -20,6 +23,7 @@ import math
 parser = argparse.ArgumentParser(description="Off-axis Gaussian vortex on a 3D cylindrical grid")
 parser.add_argument("--nr", type=int, default=32, help="cells across the radius; twice as many around (default 32)")
 parser.add_argument("--mach", type=float, default=0.1, help="Mach number of the peak swirl speed (default 0.1)")
+parser.add_argument("--re", type=float, default=0.0, help="Reynolds number (peak speed) a/nu; 0 (default) is inviscid")
 parser.add_argument("--explicit", action="store_true", help="explicit HLLC solver instead of the projection")
 args, _ = parser.parse_known_args()
 
@@ -39,6 +43,8 @@ vel_r, vel_t = f"{u_Y}*sin(z) + {u_Z}*cos(z)", f"{u_Y}*cos(z) - {u_Z}*sin(z)"
 pres = f"{p_inf} - {0.25 * rho * omega**2 * a**2}*{gauss}**2"
 
 solver = {"cfl_target": 0.3} if args.explicit else {"cfl_target": 0.4, "proj_method": "T", "proj_max_acfl": 100.0}
+if args.re > 0.0:
+    solver.update({"viscous": "T", "fluid_pp(1)%Re(1)": args.re / (rho * v_max * a)})
 
 print(
     json.dumps(

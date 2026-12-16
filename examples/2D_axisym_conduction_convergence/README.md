@@ -91,3 +91,15 @@ Second-order convergence (`B = 0.4`, `r`-dependent exact answer):
 
 The axis cell converges at the same second order as the bulk. Cell 1 has an error of 1.19e-02 at
 every resolution, as expected from the shared face-gradient form described above.
+
+`PROJ=1` runs the case with the all-Mach pressure projection (`proj_method`), where the conducted heat reaches the energy
+through the pressure. The flat field (`B = 0`) is returned to 1e-6 in every cell, the axis cell included, and with
+`B = 0.4`:
+
+| NR  | axis rel err | cell 1 rel err | bulk L2 rel err |
+|-----|--------------|----------------|-----------------|
+| 50  | 1.273e-04    | 2.343e-04      | 2.348e-04       |
+| 100 | 3.198e-05    | 5.824e-05      | 5.819e-05       |
+
+The projection scales the two-point gradient on the first radial face to the place of the face, so cell 1 converges
+with the rest.

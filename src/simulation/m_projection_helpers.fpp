@@ -13,8 +13,8 @@ module m_projection_helpers
 
     implicit none
 
-    private; public :: s_proj_set_bounds, f_wall_face, f_cell_radius, f_face_radius, f_arc, f_face_dist, f_azim_face_vel, f_cond, &
-        & f_face_dvel_p, f_capillary_accel, f_normal
+    private; public :: s_proj_set_bounds, f_wall_face, f_cell_radius, f_face_radius, f_arc, f_face_dist, f_axis_grad_scale, &
+        & f_azim_face_vel, f_cond, f_face_dvel_p, f_capillary_accel, f_normal
 
 contains
 
@@ -85,7 +85,25 @@ contains
 
     end function f_arc
 
-    !> Distance from the center of cell (j, k, l) to that of the next cell in direction dir
+    !> The first radial face of a 2D axisymmetric grid is not midway between its cells, because the axis cell has half the width of
+    !! the rest. A two-point difference across that face is the gradient midway between the two centers; every field is even in r,
+    !! so its gradient is odd and reaches the face scaled by the ratio of the two radii. One for every other face
+    pure function f_axis_grad_scale(k) result(scale)
+
+        $:GPU_ROUTINE(function_name='f_axis_grad_scale', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: k
+        real(wp)            :: scale
+
+        scale = 1._wp
+        if (grid_geometry == 2) then
+            if (y_cb(k - 1) <= 0._wp .and. y_cb(k) > 0._wp) scale = 2._wp*y_cb(k)/(y_cc(k) + y_cc(k + 1))
+        end if
+
+    end function f_axis_grad_scale
+
+    !> Distance from the center of cell (j, k, l) to that of the next cell in direction dir, as its two-point gradient needs it
+    !! (f_axis_grad_scale)
     pure function f_face_dist(dir, j, k, l) result(dist)
 
         $:GPU_ROUTINE(function_name='f_face_dist', parallelism='[seq]', cray_inline=True)
@@ -97,7 +115,7 @@ contains
         case (1)
             dist = 0.5_wp*(dx(j) + dx(j + 1))
         case (2)
-            dist = 0.5_wp*(dy(k) + dy(k + 1))
+            dist = 0.5_wp*(dy(k) + dy(k + 1))/f_axis_grad_scale(k)
         case default
             dist = 0.5_wp*(dz(l) + dz(l + 1))
             if (grid_geometry == 3) dist = y_cc(k)*0.5_wp*(f_arc(l) + f_arc(l + 1))

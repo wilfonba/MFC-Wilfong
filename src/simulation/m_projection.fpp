@@ -20,7 +20,7 @@ module m_projection
     use m_body_forces
     use m_riemann_state
     use m_projection_helpers
-    use m_surface_tension, only: f_dw_diff
+    use m_surface_tension, only: f_dw_diff, f_face_wt_y
     use m_multigrid
     use m_multigrid_levels, only: mg_lev, f_seam_rank
     use m_nvtx
@@ -225,6 +225,11 @@ contains
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
                             u_face(j, k, l, ${NORM_DIR}$) = 0.5_wp*(real(q_prim_vf(mom_idx)%sf(j, k, l), &
                                    & wp) + real(q_prim_vf(mom_idx)%sf(${SF(' + 1')}$), wp))
+                            #:if NORM_DIR == 2
+                                if (grid_geometry == 2) u_face(j, k, l, &
+                                    & 2) = (1._wp - f_face_wt_y(k))*real(q_prim_vf(mom_idx)%sf(j, k, l), &
+                                    & wp) + f_face_wt_y(k)*real(q_prim_vf(mom_idx)%sf(j, k + 1, l), wp)
+                            #:endif
                             #:if NORM_DIR == 3
                                 if (grid_geometry == 3) u_face(j, k, l, 3) = f_ring_face_vel(j, k, l, &
                                     & real(q_prim_vf(mom_idx - 1)%sf(j, k, l), wp), real(q_prim_vf(mom_idx)%sf(j, k, l), wp), &
@@ -574,6 +579,8 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             #:set RLO, RHI, WID = MET[NORM_DIR]
+            ! The conduction flux is a two-point gradient
+            #:set GLO, GHI = ('f_axis_grad_scale(k - 1)*', 'f_axis_grad_scale(k)*') if NORM_DIR == 2 else ('', '')
             if (id == ${NORM_DIR}$) then
                 $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, rho, gamma, pi_inf, qv, alpha_rho, alpha]')
                 do l = 0, p
@@ -581,8 +588,8 @@ contains
                         do j = 0, m
                             call s_compute_species_fraction(q_prim_vf, j, k, l, alpha_rho, alpha)
                             call s_compute_mixture_coefficients(alpha_rho, alpha, rho, gamma, pi_inf, qv)
-                            p_rate(j, k, l) = p_rate(j, k, l) + (${RLO}$flux_src_rs_vf(${SF(' - 1')}$, &
-                                   & eqn_idx%E) - ${RHI}$flux_src_rs_vf(j, k, l, eqn_idx%E))/(${WID}$*gamma)
+                            p_rate(j, k, l) = p_rate(j, k, l) + (${RLO}$${GLO}$flux_src_rs_vf(${SF(' - 1')}$, &
+                                   & eqn_idx%E) - ${RHI}$${GHI}$flux_src_rs_vf(j, k, l, eqn_idx%E))/(${WID}$*gamma)
                         end do
                     end do
                 end do
@@ -665,8 +672,10 @@ contains
 
     end function f_interface_normal
 
-    !> Curvature kappa = -div(n) in the interface band, with n = grad(alpha_1)/|grad(alpha_1)|. On an axisymmetric grid div(n) gains
-    !! n_r/r, and the radial differences are second order about the half-width axis cell (f_dw_diff)
+    !> Curvature kappa = -div(n) in the interface band, with n = grad(alpha_1)/|grad(alpha_1)|. On a cylindrical grid div(n) gains
+    !! n_r/r, and the radial differences are second order about the half-width axis cell of a 2D grid (f_dw_diff). In 3D the
+    !! azimuthal derivatives are over r, which is negative in the ghost rows across the axis: they hold the cells half a turn away,
+    !! whose r and theta directions are reversed
     subroutine s_compute_curvature(q_cons_vf)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
@@ -682,7 +691,7 @@ contains
                                & wp)/(x_cc(j + 1) - x_cc(j - 1))
                     grad_alpha(j, k, l, 2) = 0._wp
                     grad_alpha(j, k, l, 3) = 0._wp
-                    if (grid_geometry == 2) then
+                    if (cyl_coord) then
                         grad_alpha(j, k, l, 2) = f_dw_diff(real(q_cons_vf(adv_idx)%sf(j, k - 1, l), wp), &
                                    & real(q_cons_vf(adv_idx)%sf(j, k, l), wp), real(q_cons_vf(adv_idx)%sf(j, k + 1, l), wp), &
                                    & y_cc(k) - y_cc(k - 1), y_cc(k + 1) - y_cc(k))
@@ -691,7 +700,7 @@ contains
                                    & wp)/(y_cc(k + 1) - y_cc(k - 1))
                     end if
                     if (num_dims > 2) grad_alpha(j, k, l, 3) = real(q_cons_vf(adv_idx)%sf(j, k, l + 1) - q_cons_vf(adv_idx)%sf(j, &
-                        & k, l - 1), wp)/(z_cc(l + 1) - z_cc(l - 1))
+                        & k, l - 1), wp)/((z_cc(l + 1) - z_cc(l - 1))*f_cell_radius(k))
                     grad_alpha(j, k, l, 0) = sqrt(grad_alpha(j, k, l, 1)**2 + grad_alpha(j, k, l, 2)**2 + grad_alpha(j, k, l, 3)**2)
                 end do
             end do
@@ -707,7 +716,7 @@ contains
                     if (grad_alpha(j, k, l, 0) > capillary_cutoff) then
                         curv_c = -(f_interface_normal(1, j + 1, k, l) - f_interface_normal(1, j - 1, k, &
                                    & l))/(x_cc(j + 1) - x_cc(j - 1))
-                        if (grid_geometry == 2) then
+                        if (cyl_coord) then
                             curv_c = curv_c - f_dw_diff(f_interface_normal(2, j, k - 1, l), f_interface_normal(2, j, k, l), &
                                                         & f_interface_normal(2, j, k + 1, l), y_cc(k) - y_cc(k - 1), &
                                                         & y_cc(k + 1) - y_cc(k)) - f_interface_normal(2, j, k, l)/y_cc(k)
@@ -716,7 +725,7 @@ contains
                                                & l))/(y_cc(k + 1) - y_cc(k - 1))
                         end if
                         if (num_dims > 2) curv_c = curv_c - (f_interface_normal(3, j, k, l + 1) - f_interface_normal(3, j, k, &
-                            & l - 1))/(z_cc(l + 1) - z_cc(l - 1))
+                            & l - 1))/((z_cc(l + 1) - z_cc(l - 1))*f_cell_radius(k))
                         curv(j, k, l, 1) = curv_c
                         curv(j, k, l, 2) = grad_alpha(j, k, l, 0)
                     end if
@@ -835,6 +844,12 @@ contains
                             else if (bc_code /= BC_DIRICHLET) then
                                 u_face(j, k, l, ${NORM_DIR}$) = 0.5_wp*(real(q_cons_vf(mom_idx)%sf(j, k, l), wp)/rhostar(j, k, &
                                        & l) + real(q_cons_vf(mom_idx)%sf(${SF(' + 1')}$), wp)/rhostar(${SF(' + 1')}$)) + dvel_bf
+                                #:if NORM_DIR == 2
+                                    if (grid_geometry == 2) u_face(j, k, l, &
+                                        & 2) = (1._wp - f_face_wt_y(k))*real(q_cons_vf(mom_idx)%sf(j, k, l), wp)/rhostar(j, k, &
+                                        & l) + f_face_wt_y(k)*real(q_cons_vf(mom_idx)%sf(j, k + 1, l), wp)/rhostar(j, k + 1, &
+                                        & l) + dvel_bf
+                                #:endif
                                 #:if NORM_DIR == 3
                                     if (grid_geometry == 3) u_face(j, k, l, 3) = f_ring_face_vel(j, k, l, &
                                         & real(q_cons_vf(mom_idx - 1)%sf(j, k, l), wp)/rhostar(j, k, l), &

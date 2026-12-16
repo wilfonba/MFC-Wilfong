@@ -2214,6 +2214,12 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, "proj_lag_corr=2", {"proj_lag_corr": 2}))
         # Each rank needs 25 cells along the split direction, which is never the azimuth
         cases.append(define_case_d(stack, "2 MPI Ranks", {"n": 49}, ppn=2))
+        proj_cond = {"fluid_pp(1)%k_therm": 1.0e-4, "fluid_pp(1)%cv": 1.0, "fluid_pp(2)%k_therm": 4.0e-4, "fluid_pp(2)%cv": 1.0}
+        cases.append(define_case_d(stack, "Conduction", proj_cond))
+        # The wedge's interface has azimuthal faces and crosses the axis ring: both surface tension models
+        proj_cap = {"surface_tension": "T", "sigma": 1.0e-3, **{f"patch_icpp({i})%cf_val": int(i == 4) for i in range(1, 5)}}
+        cases.append(define_case_d(stack, "capillary=T", proj_cap))
+        cases.append(define_case_d(stack, ["capillary=T", "surface_tension_model=2"], {**proj_cap, "surface_tension_model": 2}))
         stack.pop()
 
         # Uniform volume fractions isolate the azimuthal terms from each solver's mixture handling.

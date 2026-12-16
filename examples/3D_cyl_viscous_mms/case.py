@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--case", default="A3", choices=["A3", "B3", "C3", "E2", "S2", "S3"], help="manufactured field; trailing digit = dimension")
     parser.add_argument("-N", type=int, default=32, help="cells in r (and theta in 3D)")
     parser.add_argument("--viscous", default="T", choices=["T", "F"], help="viscosity (species cases: diffusion) on or off")
+    parser.add_argument("--proj", action="store_true", help="all-Mach pressure projection (proj_method) instead of the explicit solver")
     args = parser.parse_args()
 
     d3 = args.case.endswith("3")
@@ -93,6 +94,8 @@ def main():
         case["fluid_pp(1)%Re(1)"] = 1.0  # mu = 1
         if args.case in ("C3", "E2"):
             case["fluid_pp(1)%Re(2)"] = 1.0  # bulk viscosity 1
+    if args.proj:
+        case["proj_method"] = "T"
     if d3:
         case.update(
             {

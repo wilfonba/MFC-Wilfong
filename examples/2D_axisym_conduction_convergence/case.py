@@ -25,6 +25,8 @@ R = 1.0
 LX = 1.0
 NX = 30
 DT = 1.0e-8
+# PROJ=1 runs the all-Mach pressure projection (proj_method), where the heat reaches the energy through the pressure
+PROJ = {"proj_method": "T"} if os.environ.get("PROJ") else {}
 
 print(
     json.dumps(
@@ -76,6 +78,7 @@ print(
             "format": 1,
             "precision": 2,
             "prim_vars_wrt": "T",
+            **PROJ,
         }
     )
 )

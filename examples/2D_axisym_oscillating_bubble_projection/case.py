@@ -25,6 +25,7 @@ parser = argparse.ArgumentParser(description="Axisymmetric oscillating bubble, a
 parser.add_argument("--eps", type=float, default=0.05, help="amplitude of the n = 2 mode (default 0.05); 0 for the static bubble")
 parser.add_argument("--ppr", type=int, default=32, help="cells per radius (default 32)")
 parser.add_argument("--periods", type=float, default=5.0, help="length of the run in periods of the n = 2 mode (default 5)")
+parser.add_argument("--model", choices=["csf", "stress"], default="csf", help="surface tension model (default csf, balanced force)")
 args, _ = parser.parse_known_args()
 
 R, eps, L, ppr = 1.0, args.eps, 4.0, args.ppr  # bubble radius, mode amplitude, domain size, cells per radius
@@ -77,7 +78,7 @@ print(
             "fluid_pp(2)%Re(1)": 1.0 / mu_g,
             "surface_tension": "T",
             "sigma": sigma,
-            "surface_tension_model": "csf",
+            "surface_tension_model": args.model,
             "format": 1,
             "precision": 2,
             "prim_vars_wrt": "T",

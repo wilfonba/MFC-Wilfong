@@ -23,7 +23,7 @@ module m_surface_tension
     private; public :: s_initialize_surface_tension_module, s_compute_capillary_source_flux, s_get_capillary, &
         & s_compute_capillary_axis_source, s_compute_capillary_hoop_source, s_compute_capillary_work, &
         & s_finalize_surface_tension_module, f_capillary_face_mom, f_csf_face_kappa, s_compute_csf_source, csf_pc_face, csf_flux, &
-        & f_dw_diff
+        & f_dw_diff, f_face_wt_y
 
     !> @name color function gradient components and magnitude
     !> @{

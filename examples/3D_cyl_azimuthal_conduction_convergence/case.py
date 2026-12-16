@@ -29,6 +29,8 @@ NX = int(os.environ.get("NX", "32"))  # weno_order 5 needs m + 1 >= 26; T is uni
 NR = int(os.environ.get("NR", "32"))
 NP = int(os.environ.get("NP", "32"))
 DT = 1.0e-8
+# PROJ=1 runs the all-Mach pressure projection (proj_method), where the heat reaches the energy through the pressure
+PROJ = {"proj_method": "T"} if os.environ.get("PROJ") else {}
 TWO_PI = 2.0 * 3.141592653589793
 
 print(
@@ -87,6 +89,7 @@ print(
             "format": 1,
             "precision": 2,
             "prim_vars_wrt": "T",
+            **PROJ,
         }
     )
 )
