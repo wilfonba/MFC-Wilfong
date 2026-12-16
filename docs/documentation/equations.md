@@ -1128,7 +1128,9 @@ the solved pressure plus that phase's share of the stage's compression, and the 
 
 **Time step.** `ICFL` becomes the advective \f$\Delta t\max_d |u_d|/\Delta x_d\f$ (reported as `AdvCFL`), and `proj_max_acfl` optionally caps the acoustic CFL (`AcCFL`); the viscous, capillary and thermal limits are unchanged.
 
-**Limitations:** `model_eqns = 2` or `3`, stiffened- or ideal-gas fluids, Cartesian coordinates; no AMR, immersed boundaries, chemistry, bubbles, elasticity or MHD. With the five-equation model a mixed interface cell compresses with the advected mixture's modulus, so gas bubbles barely expand or contract with pressure; the six-equation model captures that volume change.
+**Axisymmetric grids.** With `cyl_coord = T` and `p = 0`, every divergence above is the finite-volume sum \f$\sum_f A_f F_f / V\f$ with the areas and volume of the annular cell, so the radial part of \f$\nabla\cdot\f$ is \f$(r_{j+1/2}F_{j+1/2} - r_{j-1/2}F_{j-1/2})/(r_j\,\Delta r_j)\f$, and the face conductances and the row scaling of the pressure system carry the same areas and volume. The face on the axis has no area, so the axis needs no condition of its own in the solve. The pressure gradient acts on faces rather than through the momentum flux, so the radial momentum has no \f$p/r\f$ source. The balanced-force curvature gains the azimuthal term \f$-n_r/r\f$.
+
+**Limitations:** `model_eqns = 2` or `3`, stiffened- or ideal-gas fluids, Cartesian or 2D axisymmetric coordinates (not 3D cylindrical); no AMR, immersed boundaries, chemistry, bubbles, elasticity or MHD. With the five-equation model a mixed interface cell compresses with the advected mixture's modulus, so gas bubbles barely expand or contract with pressure; the six-equation model captures that volume change.
 
 ---
 

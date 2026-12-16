@@ -527,6 +527,15 @@ def _csf_drop_checks(cases):
     mode2 = _axisym_drop(**csf, **{"patch_icpp(2)%geometry": 13, "patch_icpp(2)%fourier_cos(2)": 0.05, "t_step_stop": 3000, "t_step_save": 30})
     spec = ConvergenceSpec(runner=run_csf_drop_period, case_path="", expected_order=0.0, tol=0.06, params=mode2)
     cases.append(define_convergence_case("Convergence -> Surface Tension -> Balanced force -> axisymmetric mode-2 period", spec))
+    # proj_method applies the model on faces, with its own curvature and the annular cells of its pressure solve. That curvature
+    # is not smoothed or averaged: the currents are 0.115 of the capillary velocity here, and 0.100 for the planar drop
+    proj = {**csf, "proj_method": "T", "bc_x%pres_out": 1.0, "bc_y%pres_out": 1.0}
+    static = _axisym_drop(**proj, t_step_stop=400, t_step_save=40)
+    spec = ConvergenceSpec(runner=run_csf_static_drop, case_path="", expected_order=0.0, tol=0.15, params={"axisym": static})
+    cases.append(define_convergence_case("Convergence -> Surface Tension -> Balanced force -> Projection -> axisymmetric static drop", spec))
+    mode2 = _axisym_drop(**proj, **{"patch_icpp(2)%geometry": 13, "patch_icpp(2)%fourier_cos(2)": 0.05, "t_step_stop": 3000, "t_step_save": 30})
+    spec = ConvergenceSpec(runner=run_csf_drop_period, case_path="", expected_order=0.0, tol=0.06, params=mode2)
+    cases.append(define_convergence_case("Convergence -> Surface Tension -> Balanced force -> Projection -> axisymmetric mode-2 period", spec))
     # curvature cap: a drop of radius 0.15 (1.95 cells) at uniform pressure, and the static drop of 13 cells per radius
     small = {f"model {i}": _planar_drop(surface_tension_model=i, curvature_cap=0.25, t_step_stop=100, t_step_save=10, **{"patch_icpp(2)%radius": 0.15, "patch_icpp(2)%pres": 1.0}) for i in (1, 2)}
     resolved = {f"model {i}": _planar_drop(surface_tension_model=i, curvature_cap=0.5, t_step_stop=50, t_step_save=50) for i in (1, 2)}
@@ -1484,19 +1493,29 @@ def list_cases() -> typing.List[TestCaseBuilder]:
 
             stack.pop()
 
-    def alter_projection(dim_info):
+    def alter_projection(dim_info, axisym=False):
         # The goldens hold the pressure solve the tests were made with: tight, without the coarse-correction scale or truncation
         stack.push("Projection", {"proj_method": "T", "proj_tol": 1e-10, "proj_mg_omega": 1.0, "proj_mg_trunc": 0.0})
+        if axisym:
+            # The same cases on the annular cells of a 2D axisymmetric grid: r = 0 stays the axis, and the patches move radially
+            axis = {"bc_y%beg": -2}
+            stack.push("Axisymmetric", {"cyl_coord": "T", **axis, **{f"patch_icpp({i})%vel(2)": v for i, v in enumerate((0.05, 0.1, 0.08), 1)}})
+        else:
+            axis = {}
+
+        def walls(bc):
+            return {**get_bc_mods(bc, dim_info), **axis}
+
         cases.append(define_case_d(stack, "", {}))
-        cases.append(define_case_d(stack, "Walls", get_bc_mods(-2, dim_info)))
-        gravity = {**get_bc_mods(-2, dim_info), "bf_x": "T", "g_x": -10.0, "k_x": 0.0, "w_x": 0.0, "p_x": 0.0}
+        cases.append(define_case_d(stack, "Walls", walls(-2)))
+        gravity = {**walls(-2), "bf_x": "T", "g_x": -10.0, "k_x": 0.0, "w_x": 0.0, "p_x": 0.0}
         cases.append(define_case_d(stack, "Gravity", gravity))
         adap = {"cfl_adap_dt": "T", "cfl_target": 0.5, "n_start": 0, "t_save": 0.1, "t_stop": 0.1}
         cases.append(define_case_d(stack, "cfl_adap_dt=T", {**adap, "proj_max_acfl": 5.0}, override_tol=1e-11))
         cases.append(define_case_d(stack, ["Gravity", "cfl_adap_dt=T"], {**gravity, **adap}))
         for ic in [1, 2] if len(dim_info[0]) > 1 else [1]:
             cases.append(define_case_d(stack, f"int_comp={ic}", {**SHARP_IC, "int_comp": ic}))
-        viscous_mods = {**get_bc_mods(-16, dim_info), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e4, "fluid_pp(2)%Re(1)": 5.0e3}
+        viscous_mods = {**walls(-16), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e4, "fluid_pp(2)%Re(1)": 5.0e3}
         cases.append(define_case_d(stack, "Viscous", viscous_mods))
         # Fluid 2 stiffened (gamma 4.4, pi_inf 1) so the phase moduli differ and Wood's and the frozen modulus do too
         six = {
@@ -1513,7 +1532,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, "Conduction", conduction))
         if len(dim_info[0]) == 2:
             # A ramped Dirichlet inflow at x = 0 and a pressure outlet at x = 1, between no-slip walls
-            inflow = {"bc_x%beg": -17, "bc_x%end": -3, "bc_y%beg": -16, "bc_y%end": -16, "bc_x%pres_out": 0.1, "bc_x%vel_in_ramp": 1e-3, "patch_icpp(1)%vel(1)": 0.5}
+            inflow = {"bc_x%beg": -17, "bc_x%end": -3, "bc_y%beg": -16, "bc_y%end": -16, "bc_x%pres_out": 0.1, "bc_x%vel_in_ramp": 1e-3, "patch_icpp(1)%vel(1)": 0.5, **axis}
             cases.append(define_case_d(stack, "Dirichlet inflow", inflow))
         if len(dim_info[0]) > 1:
             capillary = {"patch_icpp(1)%cf_val": 1, "patch_icpp(2)%cf_val": 0, "patch_icpp(3)%cf_val": 1, "sigma": 0.1, "surface_tension": "T"}
@@ -1528,6 +1547,8 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             cases.append(define_case_d(stack, ["model_eqns=3", "Viscous", "Gravity", "Conduction", "capillary=T", "int_comp=2", "cfl_adap_dt=T"], {**six, **physics}))
             boundaries = {**inflow, **capillary, **SHARP_IC, "surface_tension_model": 2}
             cases.append(define_case_d(stack, ["model_eqns=3", "Dirichlet inflow", "capillary=T", "surface_tension_model=2", "2 MPI Ranks"], {**six, **boundaries}, ppn=2))
+        if axisym:
+            stack.pop()
         stack.pop()
 
     def alter_igr(amr_variant=False):
@@ -1841,6 +1862,8 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             if num_fluids == 2:
                 alter_int_comp(dim_info)
                 alter_projection(dim_info)
+                if len(dim_info[0]) == 2:
+                    alter_projection(dim_info, axisym=True)
 
             if len(dim_info[0]) == 1 or (len(dim_info[0]) > 1 and num_fluids == 2):
                 # Fourier conduction. The 2-fluid row covers the volume-fraction-weighted face
@@ -5197,6 +5220,8 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 "2D_hardcoded_ic",
                 # Analytic initial conditions need their own build; the suite covers the projection's gravity
                 "2D_rising_bubble_projection",
+                # Analytic initial conditions need their own build; the suite covers the projection on axisymmetric grids
+                "2D_axisym_hill_vortex_projection",
                 "2D_rising_bubble_expansion",
                 "2D_rayleigh_benard_projection",
                 # Analytic initial conditions need their own build, and the 25-cell cap leaves the orifice patch under two cells

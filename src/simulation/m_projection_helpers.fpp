@@ -13,7 +13,8 @@ module m_projection_helpers
 
     implicit none
 
-    private; public :: s_proj_set_bounds, f_wall_face, f_cond, f_face_dvel_p, f_capillary_accel, f_normal
+    private; public :: s_proj_set_bounds, f_wall_face, f_cell_radius, f_face_radius, f_cond, f_face_dvel_p, f_capillary_accel, &
+        & f_normal
 
 contains
 
@@ -43,6 +44,32 @@ contains
         is_wall = code == BC_REFLECTIVE .or. code == BC_SLIP_WALL .or. code == BC_NO_SLIP_WALL
 
     end function f_wall_face
+
+    !> Radial metric of the volume of the cells of row k and of the area of their axial faces: their radius on a cylindrical grid
+    pure function f_cell_radius(k) result(r)
+
+        $:GPU_ROUTINE(function_name='f_cell_radius', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: k
+        real(wp)            :: r
+
+        r = 1._wp
+        if (cyl_coord) r = y_cc(k)
+
+    end function f_cell_radius
+
+    !> Radial metric of the area of the radial face between rows k and k + 1: its radius, zero on the axis
+    pure function f_face_radius(k) result(r)
+
+        $:GPU_ROUTINE(function_name='f_face_radius', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: k
+        real(wp)            :: r
+
+        r = 1._wp
+        if (cyl_coord) r = y_cb(k)
+
+    end function f_face_radius
 
     !> Face conductance A_f/(rho_f*d_f) with the arithmetic face density
     pure function f_cond(rho_a, rho_b, area, dist) result(cond)
