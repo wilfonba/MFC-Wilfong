@@ -299,7 +299,8 @@ PHYSICS_DOCS = {
         "title": "All-Mach Pressure Projection",
         "category": "Feature Compatibility",
         "explanation": (
-            "Five-equation (Allaire, model_eqns = 2) or six-equation (model_eqns = 3) model on a Cartesian or 2D axisymmetric grid. The six-equation "
+            "Five-equation (Allaire, model_eqns = 2) or six-equation (model_eqns = 3) model on a Cartesian, 2D axisymmetric or 3D cylindrical grid "
+            "(3D cylindrical without surface tension or heat conduction). The six-equation "
             "pressure solve uses the frozen modulus sum(alpha_k K_k), or Wood's modulus with proj_woods_modulus, and rebuilds the "
             "phase energies from the solved pressure, so interface compression (int_comp) is allowed with it and relax is not. "
             "Walls, periodic, extrapolation (pressure outlets with pres_out) "
@@ -2315,7 +2316,11 @@ class CaseValidator:
             cfl_dt and max_acfl == 0 and not forced,
             "proj_method with cfl_adap_dt/cfl_const_dt needs proj_max_acfl > 0 or a body force to bound dt for fluid at rest",
         )
-        self.prohibit(self.get("cyl_coord", "F") == "T" and (self.get("p") or 0) > 0, "proj_method does not support 3D cylindrical coordinates")
+        cyl_3d = self.get("cyl_coord", "F") == "T" and (self.get("p") or 0) > 0
+        if cyl_3d:
+            # Not verified on a 3D cylindrical grid; the balanced-force curvature has no azimuthal metric
+            for flag in ["surface_tension", "heat_conduction"]:
+                self.prohibit(self.get(flag, "F") == "T", f"proj_method does not support {flag} in 3D cylindrical coordinates")
         self.prohibit((self.get("low_Mach") or 0) != 0, "low_Mach corrects the HLLC Riemann solver, which proj_method does not use")
         for flag in [
             "igr",
@@ -2342,7 +2347,8 @@ class CaseValidator:
         for d in ["x", "y", "z"]:
             for e in ["beg", "end"]:
                 bc = self.get(f"bc_{d}%{e}")
-                self.prohibit(bc is not None and bc not in [-1, -2, -3, -15, -16, -17], f"proj_method does not support bc_{d}%{e} = {bc}")
+                axis = cyl_3d and d == "y" and e == "beg" and bc == -14
+                self.prohibit(bc is not None and not axis and bc not in [-1, -2, -3, -15, -16, -17], f"proj_method does not support bc_{d}%{e} = {bc}")
         # The solve reads every face's code from bc_type, which boundary patches overwrite
         for i in range(1, (self.get("num_bc_patches", 0) or 0) + 1):
             bc = self.get(f"patch_bc({i})%type")

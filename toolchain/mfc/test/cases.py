@@ -996,6 +996,13 @@ def _cyl_wall_checks(cases):
     for label, rs in (("HLL", {"riemann_solver": 1}), ("HLLC", {"riemann_solver": 2})):
         spec = ConvergenceSpec(runner=run_cyl_cross_axis, case_path="", expected_order=0.0, tol=1.0e-10, params={**cross, **rs})
         cases.append(define_convergence_case(f"Convergence -> Cylindrical -> uniform flow across the axis -> {label}", spec))
+    # The all-Mach projection keeps both states too: the chord metric of the face divergence, face velocities and cell
+    # corrections turned between the cell and face bases, and the wall's centrifugal pressure gradient
+    proj = {"proj_method": "T"}
+    spec = ConvergenceSpec(runner=run_cyl_cross_axis, case_path="", expected_order=0.0, tol=1.0e-10, params={**cross, **proj, "bc_y%pres_out": 1.0})
+    cases.append(define_convergence_case("Convergence -> Cylindrical -> uniform flow across the axis -> Projection", spec))
+    spec = ConvergenceSpec(runner=run_cyl_wall_swirl, case_path="", expected_order=0.0, tol=1.0e-10, params={**cyl, **proj, "bc_y%end": -15})
+    cases.append(define_convergence_case("Convergence -> 3D Cylindrical -> slip wall at r = R -> solid-body rotation -> Projection", spec))
     # Off-axis disk on an x face (Cartesian y, z) and a circle on r = R across theta = 0 (arc length R dtheta, wrapped)
     patches = {"num_bc_patches": 2, "bc_x%beg": -3, "bc_x%end": -3, "bc_y%end": -3}
     for i, (d, loc, typ, c, rad) in enumerate([(1, -1, -16, {2: 0.35, 3: -0.2}, 0.3), (2, 1, -15, {1: 0.5, 3: 0.1}, 0.4)], 1):
@@ -2196,6 +2203,18 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             "patch_icpp(4)%r0": 1,
             "patch_icpp(4)%v0": 0,
         }
+
+        # All-Mach projection on the wedge cells: the axisymmetric base patches, then the wedge with swirl (azimuthal faces, the
+        # hoop terms and the pressure gradient across the axis), with viscosity, the momentum lag correction and on two ranks
+        proj = {"model_eqns": 2, "proj_method": "T", "proj_tol": 1e-10, "proj_mg_omega": 1.0, "proj_mg_trunc": 0.0}
+        cases.append(define_case_d(stack, "Projection", proj))
+        stack.push("Projection -> Azimuthal", {**proj, **theta_wedge, **{f"patch_icpp({i})%vel(3)": 0.1 for i in range(1, 5)}})
+        cases.append(define_case_d(stack, "", {}))
+        cases.append(define_case_d(stack, "Viscous", {"viscous": "T", "fluid_pp(1)%Re(1)": 1.0e3, "fluid_pp(2)%Re(1)": 5.0e2}))
+        cases.append(define_case_d(stack, "proj_lag_corr=2", {"proj_lag_corr": 2}))
+        # Each rank needs 25 cells along the split direction, which is never the azimuth
+        cases.append(define_case_d(stack, "2 MPI Ranks", {"n": 49}, ppn=2))
+        stack.pop()
 
         # Uniform volume fractions isolate the azimuthal terms from each solver's mixture handling.
         uniform_mixture = {f"patch_icpp({i})%{q}({f})": v for i in range(1, 5) for f in (1, 2) for q, v in (("alpha", 0.5), ("alpha_rho", 0.25))}
@@ -5222,6 +5241,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 "2D_rising_bubble_projection",
                 # Analytic initial conditions need their own build; the suite covers the projection on axisymmetric grids
                 "2D_axisym_hill_vortex_projection",
+                "3D_cyl_offaxis_vortex_projection",
                 "2D_rising_bubble_expansion",
                 "2D_rayleigh_benard_projection",
                 # Analytic initial conditions need their own build, and the 25-cell cap leaves the orifice patch under two cells

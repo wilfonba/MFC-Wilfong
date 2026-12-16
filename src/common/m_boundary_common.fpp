@@ -404,6 +404,8 @@ contains
                     call s_scalar_periodic(scalar_sf, bc_dir, bc_loc, k, l)
                 case (BC_REFLECTIVE)
                     call s_scalar_reflective(scalar_sf, bc_dir, bc_loc, k, l)
+                case (BC_AXIS)
+                    if (bc_dir == 2 .and. bc_loc == -1) call s_scalar_axis(scalar_sf, k, l)
                 case default
                     call s_scalar_ghost_cell_extrapolation(scalar_sf, bc_dir, bc_loc, k, l)
                 end select

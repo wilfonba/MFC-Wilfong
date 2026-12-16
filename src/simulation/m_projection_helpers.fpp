@@ -13,8 +13,8 @@ module m_projection_helpers
 
     implicit none
 
-    private; public :: s_proj_set_bounds, f_wall_face, f_cell_radius, f_face_radius, f_cond, f_face_dvel_p, f_capillary_accel, &
-        & f_normal
+    private; public :: s_proj_set_bounds, f_wall_face, f_cell_radius, f_face_radius, f_arc, f_face_dist, f_azim_face_vel, f_cond, &
+        & f_face_dvel_p, f_capillary_accel, f_normal
 
 contains
 
@@ -70,6 +70,53 @@ contains
         if (cyl_coord) r = y_cb(k)
 
     end function f_face_radius
+
+    !> Extent of the cells of plane l in z: dz, but on a 3D cylindrical grid the chord of their arc over the radius, 2 sin(dz/2).
+    !! The faces carry point values, and with the chord a uniform flow has no divergence (as m_rhs's azimuthal sweep)
+    pure function f_arc(l) result(arc)
+
+        $:GPU_ROUTINE(function_name='f_arc', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: l
+        real(wp)            :: arc
+
+        arc = dz(l)
+        if (grid_geometry == 3) arc = 2._wp*sin(0.5_wp*dz(l))
+
+    end function f_arc
+
+    !> Distance from the center of cell (j, k, l) to that of the next cell in direction dir
+    pure function f_face_dist(dir, j, k, l) result(dist)
+
+        $:GPU_ROUTINE(function_name='f_face_dist', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: dir, j, k, l
+        real(wp)            :: dist
+
+        select case (dir)
+        case (1)
+            dist = 0.5_wp*(dx(j) + dx(j + 1))
+        case (2)
+            dist = 0.5_wp*(dy(k) + dy(k + 1))
+        case default
+            dist = 0.5_wp*(dz(l) + dz(l + 1))
+            if (grid_geometry == 3) dist = y_cc(k)*0.5_wp*(f_arc(l) + f_arc(l + 1))
+        end select
+
+    end function f_face_dist
+
+    !> Azimuthal velocity on the face between two cells of a ring from their (u_r, u_theta), each turned to the face's basis by its
+    !! half angle: exact for a uniform flow, whose components vary around the ring
+    pure function f_azim_face_vel(ur_a, ut_a, ur_b, ut_b, half_a, half_b) result(u_f)
+
+        $:GPU_ROUTINE(function_name='f_azim_face_vel', parallelism='[seq]', cray_inline=True)
+
+        real(wp), intent(in) :: ur_a, ut_a, ur_b, ut_b, half_a, half_b
+        real(wp)             :: u_f
+
+        u_f = 0.5_wp*(ut_a*cos(half_a) - ur_a*sin(half_a) + ut_b*cos(half_b) + ur_b*sin(half_b))
+
+    end function f_azim_face_vel
 
     !> Face conductance A_f/(rho_f*d_f) with the arithmetic face density
     pure function f_cond(rho_a, rho_b, area, dist) result(cond)

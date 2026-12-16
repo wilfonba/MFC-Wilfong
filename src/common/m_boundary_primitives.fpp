@@ -1462,6 +1462,22 @@ contains
 
     end subroutine s_scalar_reflective
 
+    !> Axis of a 3D cylindrical grid: a scalar's ghosts take the cells half a turn away, as s_axis.
+    subroutine s_scalar_axis(scalar_sf, k, l)
+
+        $:GPU_ROUTINE(function_name='s_scalar_axis', parallelism='[seq]', cray_inline=True)
+        type(scalar_field), dimension(1:), intent(inout) :: scalar_sf
+        integer, intent(in)                              :: k, l
+        integer                                          :: j, l_opp
+
+        l_opp = l + ((p + 1)/2)
+        if (z_cc(l) >= pi) l_opp = l - ((p + 1)/2)
+        do j = 1, buff_size
+            scalar_sf(1)%sf(k, -j, l) = scalar_sf(1)%sf(k, j - 1, l_opp)
+        end do
+
+    end subroutine s_scalar_axis
+
     !> Extrapolate a scalar field into ghost cells by copying boundary values.
     subroutine s_scalar_ghost_cell_extrapolation(scalar_sf, bc_dir, bc_loc, k, l)
 

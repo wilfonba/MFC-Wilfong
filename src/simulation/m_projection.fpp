@@ -7,7 +7,8 @@
 
 !> @brief All-Mach pressure projection, Fuster and Popinet JCP (2018): advection by a persistent face velocity, then the face-based
 !! pressure equation p - rho*c^2*tau^2*div(rho_f^-1 grad p) = p_adv - rho*c^2*tau*div(u*_f), solved by m_multigrid. Every divergence
-!! is the finite-volume sum of A_f F_f over V_c, so a 2D axisymmetric grid enters through the radii of its faces and cells alone
+!! is the finite-volume sum of A_f F_f over V_c, so a cylindrical grid enters through the radii of its faces and cells and, in 3D,
+!! the arc of its cells (f_arc); there the momentum also turns with the basis from one azimuthal face to the next
 module m_projection
 
     use m_derived_types
@@ -27,8 +28,9 @@ module m_projection
 
     implicit none
 
-    ! Radial metric of a face flux difference in direction d: the radii of the low and high faces and of the cell, RAD[d]
-    #:set RAD = {1: ('', '', ''), 2: ('f_face_radius(k - 1)*', 'f_face_radius(k)*', 'f_cell_radius(k)*'), 3: ('', '', '')}
+    ! Metric of a face flux difference in direction d: the radii of the low and high faces and the extent of the cell, MET[d]
+    #:set MET = {1: ('', '', 'dx(j)'), 2: ('f_face_radius(k - 1)*', 'f_face_radius(k)*', 'f_cell_radius(k)*dy(k)'), &
+        & 3: ('', '', 'f_cell_radius(k)*f_arc(l)')}
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
         & s_projection_apply, s_projection_dt_begin, s_finalize_projection_module
@@ -54,6 +56,11 @@ module m_projection
     !> grad(alpha_1) (1:num_dims) and its magnitude (0), set over two ghost layers
     real(wp), allocatable, dimension(:,:,:,:) :: grad_alpha
     $:GPU_DECLARE(create='[curv, grad_alpha]')
+
+    !> 3D cylindrical: each ring's azimuthal mean of (u_r, u_theta). Only the remainder turns with the basis from cell to face, so
+    !! both a swirling and a uniform flow are carried exactly (as m_rhs's azimuthal reconstruction)
+    real(wp), allocatable, dimension(:,:,:) :: ring_vel
+    $:GPU_DECLARE(create='[ring_vel]')
 
     !> Boundary code of each domain face, low (1) and high (2) side, copied from bc_type: walls and boundary patches per face
     integer, allocatable, dimension(:,:,:) :: bc_face_x, bc_face_y, bc_face_z
@@ -88,6 +95,12 @@ contains
                    & rhostar(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
         @:ALLOCATE(p_sys_rhs(0:m, 0:n, 0:p), p_guess(0:m, 0:n, 0:p))
         @:ALLOCATE(p_solved(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
+
+        if (grid_geometry == 3) then
+            @:ALLOCATE(ring_vel(0:m, 0:n, 1:2))
+        else
+            @:ALLOCATE(ring_vel(0:0, 0:0, 1:2))
+        end if
 
         ! Zeroed so that copying u_face over the whole buffer (s_projection_apply) never moves unset values
         u_face = 0._wp
@@ -169,7 +182,8 @@ contains
             #:endfor
             hmin = minval(dx(0:m))
             if (n > 0) hmin = min(hmin, minval(dy(0:n)))
-            if (p > 0) hmin = min(hmin, minval(dz(0:p)))
+            ! dz is an angle on a 3D cylindrical grid, where only the axial force is allowed
+            if (p > 0 .and. grid_geometry /= 3) hmin = min(hmin, minval(dz(0:p)))
             if (amax > 0._wp) icfl_dt = min(icfl_dt, cfl_target*sqrt(hmin/sqrt(amax)))
         end if
 
@@ -196,6 +210,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
         integer                                             :: mom_idx, j, k, l
 
+        if (grid_geometry == 3) call s_ring_velocity(q_prim_vf, .false.)
         #:for NORM_DIR, STENCIL_VAR, COORDS in &
                 [(1, 'j', '{STENCIL_IDX}, k, l'), &
                  (2, 'k', 'j, {STENCIL_IDX}, l'), &
@@ -210,6 +225,12 @@ contains
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
                             u_face(j, k, l, ${NORM_DIR}$) = 0.5_wp*(real(q_prim_vf(mom_idx)%sf(j, k, l), &
                                    & wp) + real(q_prim_vf(mom_idx)%sf(${SF(' + 1')}$), wp))
+                            #:if NORM_DIR == 3
+                                if (grid_geometry == 3) u_face(j, k, l, 3) = f_ring_face_vel(j, k, l, &
+                                    & real(q_prim_vf(mom_idx - 1)%sf(j, k, l), wp), real(q_prim_vf(mom_idx)%sf(j, k, l), wp), &
+                                    & real(q_prim_vf(mom_idx - 1)%sf(j, k, l + 1), wp), real(q_prim_vf(mom_idx)%sf(j, k, l + 1), &
+                                    & wp))
+                            #:endif
                             if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) u_face(j, k, l, ${NORM_DIR}$) = 0._wp
                         end do
                     end do
@@ -219,6 +240,48 @@ contains
         #:endfor
 
     end subroutine s_projection_init_faces
+
+    !> Ring means of (u_r, u_theta) from the velocities in q_vf, or from its momenta over rhostar (cons)
+    subroutine s_ring_velocity(q_vf, cons)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_vf
+        logical, intent(in)                                 :: cons
+        real(wp)                                            :: sum_r, sum_t, rho
+        integer                                             :: j, k, l
+
+        $:GPU_PARALLEL_LOOP(collapse=2, private='[j, k, l, sum_r, sum_t, rho]')
+        do k = 0, n
+            do j = 0, m
+                sum_r = 0._wp; sum_t = 0._wp
+                $:GPU_LOOP(parallelism='[seq]')
+                do l = 0, p
+                    rho = 1._wp
+                    if (cons) rho = rhostar(j, k, l)
+                    sum_r = sum_r + real(q_vf(eqn_idx%mom%beg + 1)%sf(j, k, l), wp)/rho
+                    sum_t = sum_t + real(q_vf(eqn_idx%mom%end)%sf(j, k, l), wp)/rho
+                end do
+                ring_vel(j, k, 1) = sum_r/real(p + 1, wp)
+                ring_vel(j, k, 2) = sum_t/real(p + 1, wp)
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_ring_velocity
+
+    !> Azimuthal velocity on the face between cells l and l + 1 of ring (j, k), whose (u_r, u_theta) are (ur_a, ut_a) and (ur_b,
+    !! ut_b): the ring mean, and the remainder turned to the face (f_azim_face_vel)
+    pure function f_ring_face_vel(j, k, l, ur_a, ut_a, ur_b, ut_b) result(u_f)
+
+        $:GPU_ROUTINE(function_name='f_ring_face_vel', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in)  :: j, k, l
+        real(wp), intent(in) :: ur_a, ut_a, ur_b, ut_b
+        real(wp)             :: u_f
+
+        u_f = ring_vel(j, k, 2) + f_azim_face_vel(ur_a - ring_vel(j, k, 1), ut_a - ring_vel(j, k, 2), ur_b - ring_vel(j, k, 1), &
+                       & ut_b - ring_vel(j, k, 2), 0.5_wp*dz(l), 0.5_wp*dz(l + 1))
+
+    end function f_ring_face_vel
 
     !> A Dirichlet (-17) face carries the normal velocity of its ghost cell, which s_dirichlet sets from the boundary buffer and its
     !! inflow ramp
@@ -327,7 +390,7 @@ contains
                  (3, 'z', 'l', 'j, k, {STENCIL_IDX}')]
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
-            #:set RLO, RHI, RC = RAD[NORM_DIR]
+            #:set RLO, RHI, WID = MET[NORM_DIR]
             if (id == ${NORM_DIR}$) then
                 ! Face fluxes. Left state of a face is the right edge of the cell before it, right state the left edge of the next
                 $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, u_f, alpha_up, alpha_rho_up, mass_flux, upwind_l]')
@@ -391,19 +454,47 @@ contains
                                 if (i /= eqn_idx%E .and. .not. (model_eqns == model_eqns_6eq .and. i >= eqn_idx%int_en%beg &
                                     & .and. i <= eqn_idx%int_en%end)) then
                                     rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((${RLO}$flux_rs_vf(${SF(' - 1')}$, &
-                                           & i) - ${RHI}$flux_rs_vf(j, k, l, i))/(${RC}$d${XYZ}$(${SV}$)), stp)
+                                           & i) - ${RHI}$flux_rs_vf(j, k, l, i))/(${WID}$), stp)
                                 end if
                             end do
                             p_rate(j, k, l) = p_rate(j, k, l) + (${RLO}$face_flux(${SF(' - 1')}$) - ${RHI}$face_flux(j, k, &
-                                   & l))/(${RC}$d${XYZ}$(${SV}$))
+                                   & l))/(${WID}$)
                         end do
                     end do
                 end do
                 $:END_GPU_PARALLEL_LOOP()
             end if
         #:endfor
+        if (id == 3 .and. grid_geometry == 3) call s_azimuthal_momentum_turn(rhs_vf)
 
     end subroutine s_projection_rhs
+
+    !> The azimuthal faces of a 3D cylindrical cell are turned by -/+ dz/2 from its basis. Projecting their momentum fluxes on it
+    !! scales the flux difference of the r and theta rows by cos(dz/2) and adds the hoop and Coriolis terms as face means
+    subroutine s_azimuthal_momentum_turn(rhs_vf)
+
+        type(scalar_field), dimension(sys_size), intent(inout) :: rhs_vf
+        real(wp)                                               :: shrink, sum_r, sum_t, dif_r, dif_t
+        integer                                                :: j, k, l, mom_r, mom_t
+
+        mom_r = eqn_idx%mom%beg + 1; mom_t = eqn_idx%mom%end
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, shrink, sum_r, sum_t, dif_r, dif_t]')
+        do l = 0, p
+            do k = 0, n
+                do j = 0, m
+                    shrink = (cos(0.5_wp*dz(l)) - 1._wp)/(y_cc(k)*f_arc(l))
+                    dif_r = flux_rs_vf(j, k, l - 1, mom_r) - flux_rs_vf(j, k, l, mom_r)
+                    dif_t = flux_rs_vf(j, k, l - 1, mom_t) - flux_rs_vf(j, k, l, mom_t)
+                    sum_r = flux_rs_vf(j, k, l - 1, mom_r) + flux_rs_vf(j, k, l, mom_r)
+                    sum_t = flux_rs_vf(j, k, l - 1, mom_t) + flux_rs_vf(j, k, l, mom_t)
+                    rhs_vf(mom_r)%sf(j, k, l) = real(real(rhs_vf(mom_r)%sf(j, k, l), wp) + shrink*dif_r + 0.5_wp*sum_t/y_cc(k), stp)
+                    rhs_vf(mom_t)%sf(j, k, l) = real(real(rhs_vf(mom_t)%sf(j, k, l), wp) + shrink*dif_t - 0.5_wp*sum_r/y_cc(k), stp)
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_azimuthal_momentum_turn
 
     !> Face data that the viscous and capillary source fluxes otherwise take from a Riemann solve: interface Reynolds numbers, the
     !! mean face velocity, and for surface tension the face velocity whose divergence makes the color function advect
@@ -482,7 +573,7 @@ contains
                  (3, 'z', 'l', 'j, k, {STENCIL_IDX}')]
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
-            #:set RLO, RHI, RC = RAD[NORM_DIR]
+            #:set RLO, RHI, WID = MET[NORM_DIR]
             if (id == ${NORM_DIR}$) then
                 $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, rho, gamma, pi_inf, qv, alpha_rho, alpha]')
                 do l = 0, p
@@ -491,7 +582,7 @@ contains
                             call s_compute_species_fraction(q_prim_vf, j, k, l, alpha_rho, alpha)
                             call s_compute_mixture_coefficients(alpha_rho, alpha, rho, gamma, pi_inf, qv)
                             p_rate(j, k, l) = p_rate(j, k, l) + (${RLO}$flux_src_rs_vf(${SF(' - 1')}$, &
-                                   & eqn_idx%E) - ${RHI}$flux_src_rs_vf(j, k, l, eqn_idx%E))/(${RC}$d${XYZ}$(${SV}$)*gamma)
+                                   & eqn_idx%E) - ${RHI}$flux_src_rs_vf(j, k, l, eqn_idx%E))/(${WID}$*gamma)
                         end do
                     end do
                 end do
@@ -512,7 +603,7 @@ contains
         div_u = (u_face(j, k, l, 1) - u_face(j - 1, k, l, 1))/dx(j)
         if (num_dims > 1) div_u = div_u + (f_face_radius(k)*u_face(j, k, l, 2) - f_face_radius(k - 1)*u_face(j, k - 1, l, &
             & 2))/(f_cell_radius(k)*dy(k))
-        if (num_dims > 2) div_u = div_u + (u_face(j, k, l, 3) - u_face(j, k, l - 1, 3))/dz(l)
+        if (num_dims > 2) div_u = div_u + (u_face(j, k, l, 3) - u_face(j, k, l - 1, 3))/(f_cell_radius(k)*f_arc(l))
 
     end function f_div_u_face
 
@@ -721,6 +812,7 @@ contains
         $:END_GPU_PARALLEL_LOOP()
 
         if (well_balanced_st) call s_compute_curvature(q_cons_vf)
+        if (grid_geometry == 3) call s_ring_velocity(q_cons_vf, .true.)
 
         ! Body forces and well-balanced surface tension enter on faces, where they meet the pressure gradient that balances them.
         ! A Dirichlet face keeps its prescribed velocity and the normal velocity vanishes on walls
@@ -743,9 +835,16 @@ contains
                             else if (bc_code /= BC_DIRICHLET) then
                                 u_face(j, k, l, ${NORM_DIR}$) = 0.5_wp*(real(q_cons_vf(mom_idx)%sf(j, k, l), wp)/rhostar(j, k, &
                                        & l) + real(q_cons_vf(mom_idx)%sf(${SF(' + 1')}$), wp)/rhostar(${SF(' + 1')}$)) + dvel_bf
+                                #:if NORM_DIR == 3
+                                    if (grid_geometry == 3) u_face(j, k, l, 3) = f_ring_face_vel(j, k, l, &
+                                        & real(q_cons_vf(mom_idx - 1)%sf(j, k, l), wp)/rhostar(j, k, l), &
+                                        & real(q_cons_vf(mom_idx)%sf(j, k, l), wp)/rhostar(j, k, l), &
+                                        & real(q_cons_vf(mom_idx - 1)%sf(j, k, l + 1), wp)/rhostar(j, k, l + 1), &
+                                        & real(q_cons_vf(mom_idx)%sf(j, k, l + 1), wp)/rhostar(j, k, l + 1)) + dvel_bf
+                                #:endif
                                 if (well_balanced_st) u_face(j, k, l, ${NORM_DIR}$) = u_face(j, k, l, &
-                                    & ${NORM_DIR}$) + tau*f_face_capillary(j, k, l, ${SF(' + 1')}$, &
-                                    & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), q_cons_vf)
+                                    & ${NORM_DIR}$) + tau*f_face_capillary(j, k, l, ${SF(' + 1')}$, f_face_dist(${NORM_DIR}$, j, &
+                                    & k, l), q_cons_vf)
                             end if
                         end do
                     end do
@@ -790,7 +889,7 @@ contains
                     div_u = f_div_u_face(j, k, l)
                     vol = dx(j)
                     if (num_dims > 1) vol = vol*dy(k)*f_cell_radius(k)
-                    if (num_dims > 2) vol = vol*dz(l)
+                    if (num_dims > 2) vol = vol*f_arc(l)
                     mg_lev(1)%diag(j, k, l) = vol/(rho_c2*tau*tau)
                     p_sys_rhs(j, k, l) = mg_lev(1)%diag(j, k, l)*((rkc(1)*p_stage(j, k, l) + rkc(2)*p_step0(j, k, &
                               & l) + rkc(3)*dt*p_rate(j, k, l))/rkc(4) - rho_c2*tau*div_u)
@@ -808,7 +907,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: tau
         real(wp), dimension(3), intent(in)                     :: accel
-        real(wp)                                               :: dvel_bf, dvel_p
+        real(wp)                                               :: dvel_bf, dvel_p, turn
         integer                                                :: j, k, l, mom_idx, bc_code
 
         ! Face correction with the operator's own conductance (area 1), so div(u_face) matches the solved pressure exactly. Cells
@@ -828,27 +927,39 @@ contains
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
-                            dvel_p = f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), &
-                                                   & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), real(p_solved(j, k, l), &
-                                                   & wp), real(p_solved(${SF(' + 1')}$), wp), tau)
+                            dvel_p = f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), f_face_dist(${NORM_DIR}$, j, k, l), &
+                                                   & real(p_solved(j, k, l), wp), real(p_solved(${SF(' + 1')}$), wp), tau)
                             u_face(j, k, l, ${NORM_DIR}$) = u_face(j, k, l, ${NORM_DIR}$) - dvel_p
                             face_flux(j, k, l) = dvel_bf - dvel_p
                             if (well_balanced_st) face_flux(j, k, l) = face_flux(j, k, l) + tau*f_face_capillary(j, k, l, &
-                                & ${SF(' + 1')}$, 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), q_cons_vf)
+                                & ${SF(' + 1')}$, f_face_dist(${NORM_DIR}$, j, k, l), q_cons_vf)
                             bc_code = f_face_bc(${NORM_DIR}$, j, k, l)
                             if (f_wall_face(bc_code)) u_face(j, k, l, ${NORM_DIR}$) = 0._wp
                             if (f_wall_face(bc_code) .or. bc_code == BC_DIRICHLET) face_flux(j, k, l) = 0._wp
+                            #:if NORM_DIR == 2
+                                ! The wall at r = R of a 3D cylindrical grid holds a swirling flow by its pressure gradient, which
+                                ! the wall cell then takes in the mean of its faces
+                                if (grid_geometry == 3 .and. k == n .and. f_wall_face(bc_code)) face_flux(j, k, &
+                                    & l) = -tau*(1.5_wp*real(q_cons_vf(eqn_idx%mom%end)%sf(j, k, l), wp)/rhostar(j, k, &
+                                    & l) - 0.5_wp*real(q_cons_vf(eqn_idx%mom%end)%sf(j, k - 1, l), wp)/rhostar(j, k - 1, &
+                                    & l))**2/y_cb(k)
+                            #:endif
                         end do
                     end do
                 end do
                 $:END_GPU_PARALLEL_LOOP()
 
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, turn]')
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
+                            turn = 1._wp
+                            #:if NORM_DIR == 3
+                                ! The azimuthal faces' accelerations, turned back to the cell's basis
+                                if (grid_geometry == 3) turn = 1._wp/cos(0.5_wp*dz(l))
+                            #:endif
                             q_cons_vf(mom_idx)%sf(j, k, l) = real(real(q_cons_vf(mom_idx)%sf(j, k, l), wp) + rhostar(j, k, &
-                                      & l)*0.5_wp*(face_flux(${SF(' - 1')}$) + face_flux(j, k, l)), stp)
+                                      & l)*turn*0.5_wp*(face_flux(${SF(' - 1')}$) + face_flux(j, k, l)), stp)
                         end do
                     end do
                 end do
@@ -916,7 +1027,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: tau
         logical, intent(in)                                    :: mom
-        real(wp)                                               :: lag_div_q, lag_div_u, du_face, u_f
+        real(wp)                                               :: lag_div_q, lag_div_u, du_face, u_f, q_nbr
         integer                                                :: lag_var, q_idx, j, k, l, n_alpha, var_beg, var_end
 
         ! A lone fluid's alpha is 1, which the difference leaves unchanged
@@ -932,7 +1043,7 @@ contains
             else
                 q_idx = eqn_idx%mom%beg + lag_var - num_fluids - n_alpha - 1
             end if
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f, q_nbr]')
             do l = 0, p
                 do k = 0, n
                     do j = 0, m
@@ -944,31 +1055,34 @@ contains
                                  (3, 'z', 'l', 'j, k, {STENCIL_IDX}', 'j, k', 'p')]
                             #:set SV = STENCIL_VAR
                             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
-                            #:set RLO, RHI, RC = RAD[NORM_DIR]
+                            #:set RLO, RHI, WID = MET[NORM_DIR]
+                            ! The neighbor's value; across an azimuthal face its momentum is turned to this cell's basis
+                            #:set NBR = lambda offs, dl: 'f_ring_value(q_cons_vf, q_idx, j, k, l, {})'.format(dl) if NORM_DIR == 3 &
+                                & else 'real(q_cons_vf(q_idx)%sf({}), wp)'.format(SF(offs))
                             if (num_dims >= ${NORM_DIR}$) then
                                 ! High face: between this cell and the next
                                 u_f = u_face(j, k, l, ${NORM_DIR}$)
                                 ! The correction
                                 if (mom) u_f = u_f - f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), &
-                                    & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), real(p_solved(j, k, l), wp), &
+                                    & f_face_dist(${NORM_DIR}$, j, k, l), real(p_solved(j, k, l), wp), &
                                     & real(p_solved(${SF(' + 1')}$), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) u_f = 0._wp
                                 du_face = ${RHI}$(u_f - u0_face(j, k, l, ${NORM_DIR}$))
-                                lag_div_q = lag_div_q + du_face*real(merge(q_cons_vf(q_idx)%sf(j, k, l), &
-                                                                     & q_cons_vf(q_idx)%sf(${SF(' + 1')}$), u_f >= 0._wp), &
-                                                                     & wp)/(${RC}$d${XYZ}$(${SV}$))
-                                lag_div_u = lag_div_u + du_face/(${RC}$d${XYZ}$(${SV}$))
+                                q_nbr = ${NBR(' + 1', 1)}$
+                                lag_div_q = lag_div_q + du_face*merge(real(q_cons_vf(q_idx)%sf(j, k, l), wp), q_nbr, &
+                                                                      & u_f >= 0._wp)/(${WID}$)
+                                lag_div_u = lag_div_u + du_face/(${WID}$)
                                 ! Low face: between the previous cell and this one
                                 u_f = u_face(${SF(' - 1')}$, ${NORM_DIR}$)
                                 if (mom) u_f = u_f - f_face_dvel_p(rhostar(${SF(' - 1')}$), rhostar(j, k, l), &
-                                    & 0.5_wp*(d${XYZ}$(${SV}$ - 1) + d${XYZ}$(${SV}$)), real(p_solved(${SF(' - 1')}$), wp), &
+                                    & f_face_dist(${NORM_DIR}$, ${SF(' - 1')}$), real(p_solved(${SF(' - 1')}$), wp), &
                                     & real(p_solved(j, k, l), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, ${SF(' - 1')}$))) u_f = 0._wp
                                 du_face = ${RLO}$(u_f - u0_face(${SF(' - 1')}$, ${NORM_DIR}$))
-                                lag_div_q = lag_div_q - du_face*real(merge(q_cons_vf(q_idx)%sf(${SF(' - 1')}$), &
-                                                                     & q_cons_vf(q_idx)%sf(j, k, l), u_f >= 0._wp), &
-                                                                     & wp)/(${RC}$d${XYZ}$(${SV}$))
-                                lag_div_u = lag_div_u - du_face/(${RC}$d${XYZ}$(${SV}$))
+                                q_nbr = ${NBR(' - 1', -1)}$
+                                lag_div_q = lag_div_q - du_face*merge(q_nbr, real(q_cons_vf(q_idx)%sf(j, k, l), wp), &
+                                                                      & u_f >= 0._wp)/(${WID}$)
+                                lag_div_u = lag_div_u - du_face/(${WID}$)
                             end if
                         #:endfor
                         if (lag_var > num_fluids .and. lag_var <= num_fluids + n_alpha) lag_div_q = lag_div_q &
@@ -991,6 +1105,31 @@ contains
         end do
 
     end subroutine s_mass_lag
+
+    !> Variable q_idx of cell (j, k, l + dl) as cell (j, k, l) holds it: on a 3D cylindrical grid the neighbor's (r, theta)
+    !! momentum, less that of the ring's mean velocity, is turned by the angle between the two cells
+    pure function f_ring_value(q_cons_vf, q_idx, j, k, l, dl) result(q)
+
+        $:GPU_ROUTINE(function_name='f_ring_value', parallelism='[seq]', cray_inline=True)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
+        integer, intent(in)                                 :: q_idx, j, k, l, dl
+        real(wp)                                            :: q, ang, rho, mr, mt
+
+        q = real(q_cons_vf(q_idx)%sf(j, k, l + dl), wp)
+        if (grid_geometry == 3 .and. (q_idx == eqn_idx%mom%beg + 1 .or. q_idx == eqn_idx%mom%end)) then
+            ang = real(dl, wp)*0.5_wp*(dz(l) + dz(l + dl))
+            rho = rhostar(j, k, l + dl)
+            mr = real(q_cons_vf(eqn_idx%mom%beg + 1)%sf(j, k, l + dl), wp) - rho*ring_vel(j, k, 1)
+            mt = real(q_cons_vf(eqn_idx%mom%end)%sf(j, k, l + dl), wp) - rho*ring_vel(j, k, 2)
+            if (q_idx == eqn_idx%mom%end) then
+                q = rho*ring_vel(j, k, 2) + mt*cos(ang) + mr*sin(ang)
+            else
+                q = rho*ring_vel(j, k, 1) + mr*cos(ang) - mt*sin(ang)
+            end if
+        end if
+
+    end function f_ring_value
 
     !> Face conductances of the pressure operator, with the operator's own face density (f_cond). A boundary face carries one only
     !! where it couples to something: a rank or periodic seam, or a pressure outlet's ghost at pres_out; elsewhere it is a wall
@@ -1022,15 +1161,15 @@ contains
                                 #:if NORM_DIR == 1
                                     area = 1._wp
                                     if (num_dims > 1) area = dy(k)*f_cell_radius(k)
-                                    if (num_dims > 2) area = area*dz(l)
+                                    if (num_dims > 2) area = area*f_arc(l)
                                 #:elif NORM_DIR == 2
                                     area = dx(j)*f_face_radius(k)
-                                    if (num_dims > 2) area = area*dz(l)
+                                    if (num_dims > 2) area = area*f_arc(l)
                                 #:else
                                     area = dx(j)*dy(k)
                                 #:endif
                                 mg_lev(1)%cond_${XYZ}$(${SF(' + 1')}$) = f_cond(rhostar(j, k, l), rhostar(${SF(' + 1')}$), area, &
-                                       & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)))
+                                       & f_face_dist(${NORM_DIR}$, j, k, l))
                             end if
                         end do
                     end do
@@ -1131,7 +1270,7 @@ contains
 
         $:GPU_EXIT_DATA(detach='[p_solved_sf(1)%sf]')
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_sys_rhs, p_guess)
-        @:DEALLOCATE(p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
+        @:DEALLOCATE(p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z, ring_vel)
         call s_finalize_multigrid_module()
 
     end subroutine s_finalize_projection_module
