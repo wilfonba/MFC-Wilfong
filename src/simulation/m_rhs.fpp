@@ -1545,7 +1545,7 @@ contains
                                                & dqL_prim_dy_n(id)%vf(eqn_idx%mom%beg:eqn_idx%mom%end), &
                                                & dqL_prim_dz_n(id)%vf(eqn_idx%mom%beg:eqn_idx%mom%end), q_prim_qp%vf, id)
         end if
-        ! The well-balanced model applies surface tension on faces in the projection instead
+        ! The balanced-force model applies surface tension on faces in the projection instead
         if (surface_tension .and. surface_tension_model == surface_tension_model_stress) then
             call s_compute_capillary_source_flux(id, isx, isy, isz)
         end if
@@ -2634,7 +2634,8 @@ contains
             end if
         end if
 
-        if (surface_tension) then
+        ! The projection rebuilds the energy from its pressure and applies the balanced-force model on faces
+        if (surface_tension .and. .not. proj_method) then
             if (csf_flux) then
                 call s_compute_csf_source(idir, q_prim_vf, rhs_vf)
             else

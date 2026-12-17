@@ -10,7 +10,7 @@ the capillary limit while `--explicit` runs the HLLC solver at the acoustic one.
 ```
 
 Unlike the original, which uses the six-equation model, this case uses the five-equation model that the projection
-requires, the well-balanced surface tension model and MTHINC interface compression.
+requires, the balanced-force surface tension model and MTHINC interface compression.
 
 ## Against the explicit solver (100^3, to t = 0.07)
 

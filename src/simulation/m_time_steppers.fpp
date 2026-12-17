@@ -32,7 +32,7 @@ module m_time_steppers
     use m_nvtx
     use m_thermochem, only: num_species
     use m_body_forces
-    use m_projection, only: s_projection_apply
+    use m_projection, only: s_projection_apply, s_projection_dt_begin
     use m_diffusion_sts, only: s_diffusion_sts, f_sts_stages, f_sts_bound
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
@@ -59,8 +59,6 @@ module m_time_steppers
     real(wp), allocatable, dimension(:,:)         :: rk_coef
     real(wp), allocatable, dimension(:)           :: rk_c    !< stage times as fractions of dt (rk_c(nstage + 1) = 1)
     integer, private                              :: num_probe_ts
-    !> The projection's first adaptive step is acoustic-limited: from rest nothing bounds the pressure-driven accelerations
-    logical, private :: proj_dt_seeded = .false.
     !> Max dt*(species loss rate) of the explicit reaction source over the run
     real(wp), private :: chem_stiff_max = 0._wp
     logical, private  :: visc_cap_warned = .false.  !< The one-time notice that visc_dt_cap limits the step was printed
@@ -798,9 +796,9 @@ contains
         real(wp), dimension(2) :: Re_chem            !< Transport-limited Reynolds numbers, for chem_params%transport_dt
         real(wp) :: T_cell                           !< Cell temperature, passed as a scalar (array elements are misaddressed)
         real(wp) :: sts_ref                          !< Step at which the super-time-stepped CFL numbers reach cfl_target
-        real(wp) :: ramp                             !< Growth cap on dt, the projection's default when ramp_ratio is unset
         logical :: proj_ac                           !< The projection's seeding step: keep the acoustic limit
-        real(wp) :: amax, hmin                       !< Projection body-force bound and smallest cell width
+        real(wp) :: c_dt                             !< Sound speed that limits dt
+        real(wp) :: proj_c_div                       !< Its divisor of c: 1, or the projection's, 0 to drop it
         logical :: is_fluid_cell                     !< Cell lies outside every immersed boundary
         integer :: bad_cell                          !< 1 + linear index of a fluid cell with no valid dt, 0 if none
         integer :: j, k, l                           !< Generic loop iterators
@@ -811,8 +809,10 @@ contains
         end if
 
         dt_prev = dt
-        proj_ac = proj_method .and. cfl_adap_dt .and. .not. proj_dt_seeded
+        proj_ac = .false.
+        proj_c_div = 1._wp
         icfl_dt_local = huge(1.0_wp)
+        if (proj_method) call s_projection_dt_begin(proj_c_div, proj_ac, icfl_dt_local)
         vcfl_dt_local = huge(1.0_wp)
         ccfl_dt_local = huge(1.0_wp)
         tcfl_dt_local = huge(1.0_wp)
@@ -826,7 +826,7 @@ contains
             if (amr .eqv. ${'.true.' if ON_AMR else '.false.'}$) then
                 $:GPU_PARALLEL_LOOP(collapse=3, firstprivate=('[pw1, pw2, pw3]' if ON_AMR else None), private='[vel, alpha, &
                                     & alpha_rho, Re, Dth, rho, vel_sum, pres, gamma, pi_inf, c, qv, fl, max_dt, is_fluid_cell, &
-                                    & Ys, Re_chem, T_cell' + (', rf' if ON_AMR else '') + ']')
+                                    & c_dt, Ys, Re_chem, T_cell' + (', rf' if ON_AMR else '') + ']')
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
@@ -845,15 +845,14 @@ contains
                                                               & vel_sum, qv, j, k, l)
                                 end if
 
-                                ! Compute mixture sound speed; the projection solves the acoustics implicitly, so only the flow
-                                ! limits dt, up to an optional cap of proj_max_acfl times the acoustic step
+                                ! Compute mixture sound speed; the projection solves the acoustics implicitly and scales it.
+                                ! Scaled into c_dt, not in place: NVHPC reads c = c/x as a product reduction on c, private or
+                                ! not, and then drops the min reductions on the inviscid and capillary candidates
                                 call s_compute_speed_of_sound(pres, rho, gamma, pi_inf, alpha, c, alpha_rho)
-                                if (proj_method .and. .not. proj_ac) then
-                                    if (proj_max_acfl > 0._wp) then
-                                        c = c/proj_max_acfl
-                                    else
-                                        c = 0._wp
-                                    end if
+                                if (proj_c_div > 0._wp) then
+                                    c_dt = c/proj_c_div
+                                else
+                                    c_dt = 0._wp
                                 end if
 
                                 if (any_non_newtonian) then
@@ -887,7 +886,7 @@ contains
                                     Re = Re_chem
                                 end if
 
-                                call s_compute_dt_from_cfl(vel, c, max_dt, rho, Re, alpha, alpha_rho, Dth, j, k, l)
+                                call s_compute_dt_from_cfl(vel, c_dt, max_dt, rho, Re, alpha, alpha_rho, Dth, j, k, l)
                                 #:if ON_AMR
                                     rf = amr_cfl_rf(j, k, l)
                                     max_dt(1) = max_dt(1)/rf**pw1
@@ -930,19 +929,6 @@ contains
         $:END_GPU_PARALLEL_LOOP()
 
         if (bad_cell > 0) call s_abort_on_bad_dt_cell(bad_cell - 1)
-
-        ! Under the projection a body force, not the sound speed, bounds dt for fluid starting from rest: a parcel accelerated
-        ! from rest over one step then moves at most cfl_target**2/2 cells
-        if (proj_method .and. bodyForces) then
-            amax = 0._wp
-            #:for XYZ in ['x', 'y', 'z']
-                if (bf_${XYZ}$) amax = amax + (abs(g_${XYZ}$) + abs(k_${XYZ}$))**2
-            #:endfor
-            hmin = minval(dx(0:m))
-            if (n > 0) hmin = min(hmin, minval(dy(0:n)))
-            if (p > 0) hmin = min(hmin, minval(dz(0:p)))
-            if (amax > 0._wp) icfl_dt_local = min(icfl_dt_local, cfl_target*sqrt(hmin/sqrt(amax)))
-        end if
 
         ! restrict the time step so an ongoing collision spans at least collision_temporal_resolution time steps; the collision
         ! flag is rank-local, so the cap enters as a candidate before the global elementwise min propagates it to all ranks
@@ -989,15 +975,11 @@ contains
                 & 'D); cfl_target = ', cfl_target, ' exceeds it'
         end if
 
-        ! limit how much the time step can grow relative to the previous step; the projection, which starts acoustic-limited,
-        ! always ramps up to its advective step
-        ramp = ramp_ratio
-        if (proj_method .and. cfl_adap_dt .and. ramp <= 0._wp) ramp = proj_ramp_default
-        if (ramp > 0._wp .and. dt_prev > 0._wp .and. .not. proj_ac .and. ramp*dt_prev < dt) then
-            dt = ramp*dt_prev
+        ! limit how much the time step can grow relative to the previous step
+        if (ramp_ratio > 0._wp .and. dt_prev > 0._wp .and. .not. proj_ac .and. ramp_ratio*dt_prev < dt) then
+            dt = ramp_ratio*dt_prev
             dt_limiter = 'RAMP'
         end if
-        proj_dt_seeded = proj_dt_seeded .or. proj_ac
         if (diff_sts) sts_stages = f_sts_stages(dt*cfl_target/sts_ref)
 
         $:GPU_UPDATE(device='[dt]')

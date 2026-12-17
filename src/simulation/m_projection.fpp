@@ -19,6 +19,7 @@ module m_projection
     use m_riemann_state
     use m_projection_helpers
     use m_multigrid
+    use m_multigrid_levels, only: mg_lev, f_seam_rank
     use m_ibm, only: ib_markers, ib_vblow, ib_blowing
     use m_thermochem, only: num_species, molecular_weights, gas_constant, get_mixture_molecular_weight, &
         & get_mixture_specific_heat_cv_mass, get_mixture_energy_mass, get_species_enthalpies_rt
@@ -29,7 +30,7 @@ module m_projection
     implicit none
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
-        & s_projection_rates, s_projection_apply, s_finalize_projection_module
+        & s_projection_rates, s_projection_apply, s_projection_dt_begin, s_finalize_projection_module
 
     real(wp), allocatable, dimension(:,:,:,:) :: u_face             !< face velocity; index j is the face between cells j and j+1
     real(wp), allocatable, dimension(:,:,:,:) :: u0_face            !< the face velocity that transported the current stage
@@ -37,16 +38,16 @@ module m_projection
     !> upwind pressure flux on the faces of one direction, then their acceleration in the correction
     real(wp), allocatable, dimension(:,:,:) :: face_flux
     real(wp), allocatable, dimension(:,:,:) :: p_stage, p_step0
-    real(wp), allocatable, dimension(:,:,:) :: rhostar            !< star density with one ghost layer
-    real(wp), allocatable, dimension(:,:,:) :: p_diag, p_sys_rhs  !< SPD system: D_c and right-hand side
-    real(wp), allocatable, dimension(:,:,:) :: p_guess            !< pressure-solve initial guess, then solution
-    !> Face conductances A_f/(rho_f d_f) of the pressure operator, x, y and z faces; indexed as u_face
-    real(wp), allocatable, dimension(:,:,:)          :: cond_x, cond_y, cond_z
+    real(wp), allocatable, dimension(:,:,:) :: rhostar  !< star density with one ghost layer
+    !> Right-hand side of the SPD pressure system. Its operator is assembled in the multigrid's finest level, mg_lev(1): the
+    !! diagonal D_c in diag, and the face conductances A_f/(rho_f d_f) in cond_x, cond_y and cond_z, each cell holding its low faces
+    real(wp), allocatable, dimension(:,:,:)          :: p_sys_rhs
+    real(wp), allocatable, dimension(:,:,:)          :: p_guess   !< pressure-solve initial guess, then solution
     real(stp), allocatable, dimension(:,:,:), target :: p_solved  !< solved pressure, with ghosts for the halo
     type(scalar_field), dimension(1)                 :: p_solved_sf
     $:GPU_DECLARE(create='[p_solved_sf]')
-    $:GPU_DECLARE(create='[u_face, u0_face, divu_face, p_rate, face_flux, p_stage, p_step0, rhostar, p_diag, p_sys_rhs, p_guess]')
-    $:GPU_DECLARE(create='[cond_x, cond_y, cond_z, p_solved]')
+    $:GPU_DECLARE(create='[u_face, u0_face, divu_face, p_rate, face_flux, p_stage, p_step0, rhostar, p_sys_rhs, p_guess]')
+    $:GPU_DECLARE(create='[p_solved]')
     !> 1 in stationary immersed-boundary cells, with ghosts: faces touching them are closed, which decouples the body from the
     !! pressure solve and keeps flow out of it, while the ghost-cell method sets the body's boundary conditions at its surface
     real(stp), allocatable, dimension(:,:,:), target :: solid
@@ -71,8 +72,8 @@ module m_projection
     $:GPU_DECLARE(create='[well_balanced_st]')
     !> Loop bounds by direction d: face_bounds(:, d) spans the d faces (-1 to m, n, p along d); plane_bounds(:, d, plane_*) one
     !! plane normal to d (m_constants)
-    type(int_bounds_info), dimension(3, 3)                               :: face_bounds
-    type(int_bounds_info), dimension(3, 3,plane_ghost_lo:plane_ghost_hi) :: plane_bounds
+    type(int_bounds_info), dimension(3, 3)                                         :: face_bounds
+    type(int_bounds_info), dimension(3, 3,proj_plane_ghost_lo:proj_plane_ghost_hi) :: plane_bounds
     !> The cells and g ghost layers (g = 1, 2) in each active direction: ghost_bounds(:, g)
     type(int_bounds_info), dimension(3, 2) :: ghost_bounds
     $:GPU_DECLARE(create='[face_bounds, plane_bounds, ghost_bounds]')
@@ -89,8 +90,7 @@ contains
         @:ALLOCATE(divu_face(0:m, 0:n, 0:p), p_rate(0:m, 0:n, 0:p), p_stage(0:m, 0:n, 0:p), p_step0(0:m, 0:n, 0:p))
         @:ALLOCATE(face_flux(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end), &
                    & rhostar(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
-        @:ALLOCATE(p_diag(0:m, 0:n, 0:p), p_sys_rhs(0:m, 0:n, 0:p))
-        @:ALLOCATE(p_guess(0:m, 0:n, 0:p), cond_x(-1:m, 0:n, 0:p), cond_y(0:m, -1:n, 0:p), cond_z(0:m, 0:n, -1:p))
+        @:ALLOCATE(p_sys_rhs(0:m, 0:n, 0:p), p_guess(0:m, 0:n, 0:p))
         @:ALLOCATE(p_solved(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end))
 
         ! Zeroed so that copying u_face over the whole buffer (s_projection_apply) never moves unset values
@@ -108,8 +108,8 @@ contains
         $:GPU_ENTER_DATA(attach='[solid_sf(1)%sf]')
 
         #:for NORM_DIR, XYZ in [(1, 'x'), (2, 'y'), (3, 'z')]
-            seam_lo(${NORM_DIR}$) = bc_${XYZ}$%beg >= 0 .or. bc_${XYZ}$%beg == BC_PERIODIC
-            seam_hi(${NORM_DIR}$) = bc_${XYZ}$%end >= 0 .or. bc_${XYZ}$%end == BC_PERIODIC
+            seam_lo(${NORM_DIR}$) = f_seam_rank(bc_${XYZ}$%beg, num_dims >= ${NORM_DIR}$) >= 0
+            seam_hi(${NORM_DIR}$) = f_seam_rank(bc_${XYZ}$%end, num_dims >= ${NORM_DIR}$) >= 0
             has_pres_out(${NORM_DIR}$) = .not. f_is_default(bc_${XYZ}$%pres_out) .and. num_dims >= ${NORM_DIR}$
             pres_out(${NORM_DIR}$) = merge(bc_${XYZ}$%pres_out, 0._wp, has_pres_out(${NORM_DIR}$))
         #:endfor
@@ -127,11 +127,11 @@ contains
         end do
         #:for NORM_DIR, LAST in [(1, 'm'), (2, 'n'), (3, 'p')]
             if (num_dims >= ${NORM_DIR}$) then
-                call s_set_bounds(${NORM_DIR}$, -1, ${LAST}$, face_bounds(:,${NORM_DIR}$))
-                call s_set_bounds(${NORM_DIR}$, -1, -1, plane_bounds(:,${NORM_DIR}$, plane_ghost_lo))
-                call s_set_bounds(${NORM_DIR}$, 0, 0, plane_bounds(:,${NORM_DIR}$, plane_first))
-                call s_set_bounds(${NORM_DIR}$, ${LAST}$, ${LAST}$, plane_bounds(:,${NORM_DIR}$, plane_last))
-                call s_set_bounds(${NORM_DIR}$, ${LAST}$ + 1, ${LAST}$ + 1, plane_bounds(:,${NORM_DIR}$, plane_ghost_hi))
+                call s_proj_set_bounds(${NORM_DIR}$, -1, ${LAST}$, face_bounds(:,${NORM_DIR}$))
+                call s_proj_set_bounds(${NORM_DIR}$, -1, -1, plane_bounds(:,${NORM_DIR}$, proj_plane_ghost_lo))
+                call s_proj_set_bounds(${NORM_DIR}$, 0, 0, plane_bounds(:,${NORM_DIR}$, proj_plane_first))
+                call s_proj_set_bounds(${NORM_DIR}$, ${LAST}$, ${LAST}$, plane_bounds(:,${NORM_DIR}$, proj_plane_last))
+                call s_proj_set_bounds(${NORM_DIR}$, ${LAST}$ + 1, ${LAST}$ + 1, plane_bounds(:,${NORM_DIR}$, proj_plane_ghost_hi))
                 do n_ghost = 1, 2
                     ghost_bounds(${NORM_DIR}$, n_ghost)%beg = -n_ghost
                     ghost_bounds(${NORM_DIR}$, n_ghost)%end = ${LAST}$ + n_ghost
@@ -149,7 +149,41 @@ contains
             @:ALLOCATE(curv(0:0, 0:0, 0:0, 1:2), grad_alpha(0:0, 0:0, 0:0, 0:3))
         end if
 
+        ! The adaptive step starts acoustic-limited, so it always ramps up to its advective size
+        if (cfl_adap_dt .and. ramp_ratio <= 0._wp) ramp_ratio = proj_ramp_default
+
     end subroutine s_initialize_projection_module
+
+    !> Before the cell loop of s_compute_dt: the sound-speed divisor (the acoustics are implicit, so only the flow limits dt, up to
+    !! an optional cap of proj_max_acfl times the acoustic step; 0 drops the sound speed), whether this is the acoustic seeding
+    !! step, and the body-force bound on the inviscid candidate
+    impure subroutine s_projection_dt_begin(c_div, seeding, icfl_dt)
+
+        real(wp), intent(out)   :: c_div
+        real(wp), intent(inout) :: icfl_dt
+        logical, intent(out)    :: seeding
+        real(wp)                :: amax, hmin
+
+        ! The first adaptive step of a fresh start is acoustic-limited: from rest nothing bounds the pressure-driven accelerations.
+        ! A restart resumes at mytime > 0 and takes its first step from its state
+
+        seeding = cfl_adap_dt .and. mytime <= 0._wp
+        c_div = merge(1._wp, max(proj_max_acfl, 0._wp), seeding)
+
+        ! A body force, not the sound speed, bounds dt for fluid starting from rest: a parcel accelerated from rest over one step
+        ! then moves at most cfl_target**2/2 cells
+        if (bodyForces) then
+            amax = 0._wp
+            #:for XYZ in ['x', 'y', 'z']
+                if (bf_${XYZ}$) amax = amax + (abs(g_${XYZ}$) + abs(k_${XYZ}$))**2
+            #:endfor
+            hmin = minval(dx(0:m))
+            if (n > 0) hmin = min(hmin, minval(dy(0:n)))
+            if (p > 0) hmin = min(hmin, minval(dz(0:p)))
+            if (amax > 0._wp) icfl_dt = min(icfl_dt, cfl_target*sqrt(hmin/sqrt(amax)))
+        end if
+
+    end subroutine s_projection_dt_begin
 
     !> Copy the boundary code of each domain face from bc_type, on the host where pre-process left it
     impure subroutine s_projection_face_codes(bc_type)
@@ -279,7 +313,7 @@ contains
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (num_dims >= ${NORM_DIR}$) then
                 mom_idx = eqn_idx%mom%beg + ${NORM_DIR - 1}$
-                #:for S, IP, GHOST in [(1, 'plane_ghost_lo', ''), (2, 'plane_last', ' + 1')]
+                #:for S, IP, GHOST in [(1, 'proj_plane_ghost_lo', ''), (2, 'proj_plane_last', ' + 1')]
                     $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
                     do l = plane_bounds(3, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(3, ${NORM_DIR}$, ${IP}$)%end
                         do k = plane_bounds(2, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(2, ${NORM_DIR}$, ${IP}$)%end
@@ -297,7 +331,8 @@ contains
 
     end subroutine s_dirichlet_faces
 
-    !> Boundary code of the face between cell (j, k, l) and the next one in direction dir: 0 inside the domain and on rank seams
+    !> Boundary code of the face between cell (j, k, l) and the next one in direction dir: negative on a physical boundary,
+    !! non-negative inside the domain (0) and on rank seams (the neighboring rank)
     pure function f_face_bc(dir, j, k, l) result(code)
 
         $:GPU_ROUTINE(function_name='f_face_bc', parallelism='[seq]', cray_inline=True)
@@ -509,7 +544,7 @@ contains
         integer, intent(in)                                                                 :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_L, alpha_R
         #:else
             real(wp), dimension(num_fluids) :: alpha_L, alpha_R
@@ -598,7 +633,7 @@ contains
             real(wp), dimension(num_species) :: rho_Y, Ys, h_RT
             real(wp)                         :: R_mix, T, cv
         #:endif
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho, alpha
@@ -743,7 +778,7 @@ contains
 
         $:GPU_ROUTINE(function_name='f_six_eqn_modulus', parallelism='[seq]', cray_inline=True)
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3), intent(in) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids), intent(in) :: alpha_rho, alpha
@@ -966,7 +1001,7 @@ contains
 
     end subroutine s_face_predictor
 
-    !> Diagonal p_diag, right-hand side p_sys_rhs and initial guess p_guess of the stage's pressure system
+    !> Diagonal (in mg_lev(1)%diag), right-hand side p_sys_rhs and initial guess p_guess of the stage's pressure system
     subroutine s_assemble_pressure_system(q_cons_vf, tau, rkc, stage)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
@@ -979,7 +1014,7 @@ contains
             real(wp), dimension(num_species) :: rho_Y, Ys
             real(wp)                         :: R_mix, T, cv
         #:endif
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho, alpha
@@ -1021,8 +1056,8 @@ contains
                     vol = dx(j)
                     if (num_dims > 1) vol = vol*dy(k)
                     if (num_dims > 2) vol = vol*dz(l)
-                    p_diag(j, k, l) = vol/(rho_c2*tau*tau)
-                    p_sys_rhs(j, k, l) = p_diag(j, k, l)*((rkc(1)*p_stage(j, k, l) + rkc(2)*p_step0(j, k, &
+                    mg_lev(1)%diag(j, k, l) = vol/(rho_c2*tau*tau)
+                    p_sys_rhs(j, k, l) = mg_lev(1)%diag(j, k, l)*((rkc(1)*p_stage(j, k, l) + rkc(2)*p_step0(j, k, &
                               & l) + rkc(3)*dt*p_rate(j, k, l))/rkc(4) - rho_c2*tau*div_u)
                     p_guess(j, k, l) = p_stage(j, k, l)
                 end do
@@ -1102,7 +1137,7 @@ contains
             real(wp), dimension(num_species) :: rho_Y, Ys
             real(wp)                         :: R_mix, T, cv, e_mix
         #:endif
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
         #:else
             real(wp), dimension(num_fluids) :: alpha_rho, alpha
@@ -1113,7 +1148,7 @@ contains
             $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, dyn_pres, rho_Y, Ys, R_mix, T, cv, e_mix]')
         #:else
             $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, gamma, pi_inf, qv, dyn_pres, alpha_rho, alpha, ps, kmix, &
-                                & k_ph, tdiv, p_ph, e_ph, e_tot, a1, r1]', firstprivate='[tau]')
+                                & k_ph, tdiv, p_ph, e_ph, e_tot, a1, r1]')
         #:endif
         do l = 0, p
             do k = 0, n
@@ -1189,7 +1224,7 @@ contains
             else
                 q_idx = eqn_idx%mom%beg + lag_var - num_fluids - n_alpha - n_spec - 1
             end if
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f]', firstprivate='[q_idx]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f]')
             do l = 0, p
                 do k = 0, n
                     do j = 0, m
@@ -1235,7 +1270,7 @@ contains
             end do
             $:END_GPU_PARALLEL_LOOP()
 
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', firstprivate='[q_idx]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
             do l = 0, p
                 do k = 0, n
                     do j = 0, m
@@ -1272,7 +1307,8 @@ contains
                                 & .and. bc_face_${XYZ}$(${BC_COORDS}$, 1) == BC_GHOST_EXTRAP)
                             if (${SV}$ == ${LAST}$) coupled = seam_hi(${NORM_DIR}$) .or. (has_pres_out(${NORM_DIR}$) &
                                 & .and. bc_face_${XYZ}$(${BC_COORDS}$, 2) == BC_GHOST_EXTRAP)
-                            cond_${XYZ}$(j, k, l) = 0._wp
+                            ! The face between this cell and the next is the next cell's low face
+                            mg_lev(1)%cond_${XYZ}$(${SF(' + 1')}$) = 0._wp
                             if (coupled .and. f_open_face(j, k, l, ${SF(' + 1')}$) > 0.5_wp) then
                                 #:if NORM_DIR == 1
                                     area = 1._wp
@@ -1284,8 +1320,8 @@ contains
                                 #:else
                                     area = dx(j)*dy(k)
                                 #:endif
-                                cond_${XYZ}$(j, k, l) = f_cond(rhostar(j, k, l), rhostar(${SF(' + 1')}$), area, &
-                                             & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)))
+                                mg_lev(1)%cond_${XYZ}$(${SF(' + 1')}$) = f_cond(rhostar(j, k, l), rhostar(${SF(' + 1')}$), area, &
+                                       & 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)))
                             end if
                         end do
                     end do
@@ -1305,7 +1341,7 @@ contains
 
         call nvtxStartRange("PROJ-MG-BUILD")
         call s_projection_conductances()
-        call s_mg_set_operator(p_diag, cond_x, cond_y, cond_z)
+        call s_mg_set_operator()
         call nvtxEndRange
         if (any(has_pres_out)) call s_pout_rhs()
         call s_mg_solve(p_sys_rhs, p_guess, iters, res)
@@ -1338,13 +1374,14 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (has_pres_out(${NORM_DIR}$)) then
-                #:for S, IP, FACE in [(1, 'plane_first', ' - 1'), (2, 'plane_last', '')]
+                #:for S, IP, FACE in [(1, 'proj_plane_first', ''), (2, 'proj_plane_last', ' + 1')]
                     $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
                     do l = plane_bounds(3, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(3, ${NORM_DIR}$, ${IP}$)%end
                         do k = plane_bounds(2, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(2, ${NORM_DIR}$, ${IP}$)%end
                             do j = plane_bounds(1, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(1, ${NORM_DIR}$, ${IP}$)%end
                                 if (bc_face_${XYZ}$(${BC_COORDS}$, ${S}$) == BC_GHOST_EXTRAP) then
-                                    p_sys_rhs(j, k, l) = p_sys_rhs(j, k, l) + cond_${XYZ}$(${SF(FACE)}$)*pres_out(${NORM_DIR}$)
+                                    p_sys_rhs(j, k, l) = p_sys_rhs(j, k, &
+                                              & l) + mg_lev(1)%cond_${XYZ}$(${SF(FACE)}$)*pres_out(${NORM_DIR}$)
                                 end if
                             end do
                         end do
@@ -1363,7 +1400,7 @@ contains
 
         #:for NORM_DIR, XYZ, BC_COORDS in [(1, 'x', 'k, l'), (2, 'y', 'j, l'), (3, 'z', 'j, k')]
             if (has_pres_out(${NORM_DIR}$)) then
-                #:for S, IP in [(1, 'plane_ghost_lo'), (2, 'plane_ghost_hi')]
+                #:for S, IP in [(1, 'proj_plane_ghost_lo'), (2, 'proj_plane_ghost_hi')]
                     $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
                     do l = plane_bounds(3, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(3, ${NORM_DIR}$, ${IP}$)%end
                         do k = plane_bounds(2, ${NORM_DIR}$, ${IP}$)%beg, plane_bounds(2, ${NORM_DIR}$, ${IP}$)%end
@@ -1386,8 +1423,8 @@ contains
         $:GPU_EXIT_DATA(detach='[p_solved_sf(1)%sf]')
         $:GPU_EXIT_DATA(detach='[solid_sf(1)%sf]')
         @:DEALLOCATE(solid)
-        @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_diag, p_sys_rhs, p_guess)
-        @:DEALLOCATE(cond_x, cond_y, cond_z, p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
+        @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_sys_rhs, p_guess)
+        @:DEALLOCATE(p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
         call s_finalize_multigrid_module()
 
     end subroutine s_finalize_projection_module

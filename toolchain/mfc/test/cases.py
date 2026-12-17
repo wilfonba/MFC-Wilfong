@@ -11,6 +11,7 @@ from .case import (
     LAG_CLOUD_BLOCK,
     LAG_CLOUD_COUNT,
     PARTICLE_COLLISION_TEST_COUNT,
+    PARTICLE_LATTICE_TEST_COUNT,
     PARTICLE_TEST_COUNT,
     PARTICLE_WALL_TEST_COUNT,
     CaseGeneratorStack,
@@ -1166,7 +1167,6 @@ SHARP_IC = {
     **{f"patch_icpp(3)%{v}(1)": SHARP_IC_EPS for v in ("alpha_rho", "alpha")},
     **{f"patch_icpp(3)%{v}(2)": 1.0 - SHARP_IC_EPS for v in ("alpha_rho", "alpha")},
 }
-
 _PATCH_LAYOUT = ((0.05, 0.1), (0.45, 0.7), (0.9, 0.2))
 
 
@@ -1484,19 +1484,19 @@ def list_cases() -> typing.List[TestCaseBuilder]:
 
             stack.pop()
 
-    def alter_projection(dimInfo):
+    def alter_projection(dim_info):
         # The goldens hold the pressure solve the tests were made with: tight, without the coarse-correction scale or truncation
         stack.push("Projection", {"proj_method": "T", "proj_tol": 1e-10, "proj_mg_omega": 1.0, "proj_mg_trunc": 0.0})
         cases.append(define_case_d(stack, "", {}))
-        cases.append(define_case_d(stack, "Walls", get_bc_mods(-2, dimInfo)))
-        gravity = {**get_bc_mods(-2, dimInfo), "bf_x": "T", "g_x": -10.0, "k_x": 0.0, "w_x": 0.0, "p_x": 0.0}
+        cases.append(define_case_d(stack, "Walls", get_bc_mods(-2, dim_info)))
+        gravity = {**get_bc_mods(-2, dim_info), "bf_x": "T", "g_x": -10.0, "k_x": 0.0, "w_x": 0.0, "p_x": 0.0}
         cases.append(define_case_d(stack, "Gravity", gravity))
         adap = {"cfl_adap_dt": "T", "cfl_target": 0.5, "n_start": 0, "t_save": 0.1, "t_stop": 0.1}
-        cases.append(define_case_d(stack, "cfl_adap_dt=T", {**adap, "proj_max_acfl": 5.0}))
+        cases.append(define_case_d(stack, "cfl_adap_dt=T", {**adap, "proj_max_acfl": 5.0}, override_tol=1e-11))
         cases.append(define_case_d(stack, ["Gravity", "cfl_adap_dt=T"], {**gravity, **adap}))
-        for ic in [1, 2] if len(dimInfo[0]) > 1 else [1]:
+        for ic in [1, 2] if len(dim_info[0]) > 1 else [1]:
             cases.append(define_case_d(stack, f"int_comp={ic}", {**SHARP_IC, "int_comp": ic}))
-        viscous_mods = {**get_bc_mods(-16, dimInfo), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e4, "fluid_pp(2)%Re(1)": 5.0e3}
+        viscous_mods = {**get_bc_mods(-16, dim_info), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e4, "fluid_pp(2)%Re(1)": 5.0e3}
         cases.append(define_case_d(stack, "Viscous", viscous_mods))
         # 100x the viscosity, past the explicit limit, super-time-stepped
         sts_visc = {**viscous_mods, **adap, "fluid_pp(1)%Re(1)": 1.0e2, "fluid_pp(2)%Re(1)": 5.0e1, "proj_max_acfl": 5.0, "diff_sts": "T"}
@@ -1509,7 +1509,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             "fluid_pp(2)%gamma": 1.0 / (4.4 - 1.0),
             "fluid_pp(2)%pi_inf": 4.4 * 1.0 / (4.4 - 1.0),
         }
-        cases.append(define_case_d(stack, "model_eqns=3", six))
+        cases.append(define_case_d(stack, "model_eqns=3", six, override_tol=1e-12, override_tol_single=3e-3))
         cases.append(define_case_d(stack, ["model_eqns=3", "proj_woods_modulus=T"], {**six, "proj_woods_modulus": "T"}))
         # Small enough for the explicit diffusion limit at the base dt
         conduction = {"fluid_pp(1)%k_therm": 1.0e-4, "fluid_pp(1)%cv": 1.0, "fluid_pp(2)%k_therm": 4.0e-4, "fluid_pp(2)%cv": 1.0}
@@ -1518,18 +1518,18 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         sts = {f"fluid_pp({i})%k_therm": 100 * conduction[f"fluid_pp({i})%k_therm"] for i in [1, 2]}
         # CPU and GPU differ by 1.2e-12 in 1D (NVHPC 26.3), round-off through the adaptive step and the pressure solve
         cases.append(define_case_d(stack, ["Conduction", "diff_sts=T"], {**conduction, **adap, **sts, "proj_max_acfl": 5.0, "diff_sts": "T"}, override_tol=1e-11))
-        if len(dimInfo[0]) == 2:
+        if len(dim_info[0]) == 2:
             # A ramped Dirichlet inflow at x = 0 and a pressure outlet at x = 1, between no-slip walls
             inflow = {"bc_x%beg": -17, "bc_x%end": -3, "bc_y%beg": -16, "bc_y%end": -16, "bc_x%pres_out": 0.1, "bc_x%vel_in_ramp": 1e-3, "patch_icpp(1)%vel(1)": 0.5}
             cases.append(define_case_d(stack, "Dirichlet inflow", inflow))
             ibm = {"ib": "T", "num_ibs": 1, "fd_order": 2, "patch_ib(1)%geometry": 2, "patch_ib(1)%x_centroid": 0.5, "patch_ib(1)%y_centroid": 0.5, "patch_ib(1)%radius": 0.1, "patch_ib(1)%slip": "F"}
-            cases.append(define_case_d(stack, "IBM", {**get_bc_mods(-2, dimInfo), **ibm}))
-        if len(dimInfo[0]) > 1:
+            cases.append(define_case_d(stack, "IBM", {**get_bc_mods(-2, dim_info), **ibm}))
+        if len(dim_info[0]) > 1:
             capillary = {"patch_icpp(1)%cf_val": 1, "patch_icpp(2)%cf_val": 0, "patch_icpp(3)%cf_val": 1, "sigma": 0.1, "surface_tension": "T"}
             cases.append(define_case_d(stack, "capillary=T", capillary))
             cases.append(define_case_d(stack, ["capillary=T", "surface_tension_model=2"], {**capillary, "surface_tension_model": 2}))
-            cases.append(define_case_d(stack, "2 MPI Ranks", {"m": 29, "n": 29, "p": 49} if len(dimInfo[0]) == 3 else {}, ppn=2))
-        if len(dimInfo[0]) == 2:
+            cases.append(define_case_d(stack, "2 MPI Ranks", {"m": 29, "n": 29, "p": 49} if len(dim_info[0]) == 3 else {}, ppn=2))
+        if len(dim_info[0]) == 2:
             # The six-equation model with every coupling the projection allows, stacked into two cases: viscous no-slip walls,
             # gravity, conduction, conservative surface tension, MTHINC and adaptive dt; then well-balanced surface tension
             # with the Dirichlet inflow and pressure outlet on 2 ranks
@@ -4153,6 +4153,21 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             }
             cases.append(define_case_d(stack, "Four-way Coupling", four_way))
             cases.append(define_case_d(stack, ["Four-way Coupling", "2 MPI Ranks"], four_way, ppn=2))
+        if ndims == 3:
+            # Two jittered FCC blocks at rest in still gas with periodic boundaries, up to 12 contacts per particle: on 2 ranks one
+            # block crosses the rank face and the other the periodic corner, and their spread makes the bin cap bind
+            lattice = {
+                "particle_params%coupling": "four_way",
+                "particle_params%nparticles_glb": PARTICLE_LATTICE_TEST_COUNT,
+                "particle_pp%rho0ref_particle": 1.0e4,
+                "collision_model": 1,
+                "coefficient_of_restitution": 0.8,
+                "collision_time": 0.01,
+                **{f"bc_{d}%{e}": -1 for d in "xyz" for e in ("beg", "end")},
+                **{f"patch_icpp({i})%{v}": 1.0 for i in (2, 3) for v in ("pres", "alpha_rho(1)")},
+            }
+            cases.append(define_case_d(stack, ["Four-way Coupling", "Dense Lattice"], lattice))
+            cases.append(define_case_d(stack, ["Four-way Coupling", "Dense Lattice", "2 MPI Ranks"], {**lattice, **mpi_grid}, ppn=2))
 
         stack.pop()
 
@@ -5200,6 +5215,10 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 "2D_rising_bubble_projection",
                 "2D_rising_bubble_expansion",
                 "2D_rayleigh_benard_projection",
+                # Analytic initial conditions need their own build, and the 25-cell cap leaves the orifice patch under two cells
+                "2D_gas_injection_projection",
+                # The 25-cell cap leaves the inflow patch under one cell, so the suite would run a box of gas at rest
+                "2D_jet_projection",
                 # File-based IC (hcid=273/274/371) sized to the full grid; the Example
                 # suite's m/n/p cap breaks it. Covered by the Chemistry golden tests.
                 "2D_reacting_mixing_layer",

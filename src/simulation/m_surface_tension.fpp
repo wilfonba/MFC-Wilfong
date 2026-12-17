@@ -45,7 +45,8 @@ module m_surface_tension
     type(scalar_field)                            :: csf_pc_face
     !> @}
     $:GPU_DECLARE(create='[csf_cs, csf_kappa_raw, csf_kappa, csf_pc_face]')
-    logical               :: csf_flux = .false.     !< model 2 through the HLLC flux; the projection applies its own on faces
+    !> Balanced-force model in the HLLC flux. With proj_method it acts on faces in m_projection instead.
+    logical               :: csf_flux
     integer, parameter    :: csf_smooth_passes = 2  !< (1, 2, 1) filter passes on the colour function before its normals
     integer, parameter    :: csf_avg_rad = 1        !< half-width of the |grad c|-weighted curvature average
     type(int_bounds_info) :: is1, is2, is3, iv
@@ -57,6 +58,8 @@ contains
     impure subroutine s_initialize_surface_tension_module
 
         integer :: j
+
+        csf_flux = surface_tension_model == surface_tension_model_csf .and. .not. proj_method
 
         @:ALLOCATE(c_divs(1:num_dims + 1))
 
@@ -70,8 +73,6 @@ contains
                    & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, num_dims + 1))
         @:ALLOCATE(gR_x(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
                    & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, num_dims + 1))
-
-        csf_flux = surface_tension_model == surface_tension_model_csf .and. .not. proj_method
 
         if (csf_flux .or. curvature_cap > 0._wp) then
             @:ALLOCATE(csf_cs(1:1), csf_kappa_raw(1:1), csf_kappa(1:1))

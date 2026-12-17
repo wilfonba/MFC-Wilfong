@@ -272,7 +272,7 @@ PHYSICS_DOCS = {
         "explanation": (
             "Requires model_eqns 2 or 3, num_fluids = 2, and the HLLC solver. The balanced-force model (surface_tension_model = 2) "
             "requires model_eqns = 2 and wave_speeds = 1, and does not yet support 3D cylindrical coordinates, AMR or characteristic boundaries; "
-            "with proj_method it is applied on the projection's faces and needs only reconstruction above first order."
+            "with proj_method it acts on faces in the pressure solve instead, without those requirements."
         ),
     },
     "check_hypoelasticity": {
@@ -308,7 +308,7 @@ PHYSICS_DOCS = {
             "Stationary immersed boundaries close the faces they touch to the solve; chemistry diffuses explicitly and reacts "
             "only operator-split. Uniform body forces (bf_x/y/z) enter the face predictor, which keeps hydrostatic states at "
             "rest; viscosity (weno_Re_flux = F) and heat conduction are explicit; surface tension is either the capillary stress "
-            "tensor or, with surface_tension_model = 2, a balanced-force face CSF."
+            "tensor or, with surface_tension_model = 2, a balanced-force CSF on faces."
         ),
     },
     "check_diffusion_sts": {
@@ -1740,11 +1740,15 @@ class CaseValidator:
         bf = "surface_tension_model = 2 (balanced-force CSF)"
         self.prohibit(not surface_tension, f"{bf} requires surface_tension = T")
         if proj:
-            # The projection puts the force on its own faces. Its curvature's interface normal is differenced from a
-            # volume-fraction gradient set over two ghost layers, which reads three; first-order reconstruction leaves two
+            # The projection applies the model on faces, with its own curvature; check_projection_simulation covers the rest
+            self.prohibit(cap is not None, f"{bf} does not support curvature_cap with proj_method")
+            # The curvature's interface normal is differenced from a volume-fraction gradient set over two ghost layers, which
+            # reads three; first-order reconstruction leaves only two
             first_order = (self._get_recon_type() == 1 and self.get("weno_order") == 1) or (self._get_recon_type() == 2 and self.get("muscl_order") == 1)
-            self.prohibit(first_order, f"{bf} with proj_method needs three ghost layers for its curvature; first-order reconstruction (weno_order = 1 or muscl_order = 1) provides two")
-            self.prohibit(cap is not None, f"curvature_cap does not act on {bf} with proj_method")
+            self.prohibit(
+                first_order,
+                f"{bf} with proj_method needs three ghost layers for its curvature; first-order reconstruction (weno_order = 1 or muscl_order = 1) provides two",
+            )
             return
         self.prohibit(model_eqns != 2, f"{bf} requires model_eqns = 2: the 6-equation HLLC flux does not take the capillary pressure")
         self.prohibit(self.get("wave_speeds") != 1, f"{bf} requires wave_speeds = 1: the pressure-based estimate reads the reconstructed pressure")
@@ -2350,7 +2354,6 @@ class CaseValidator:
             "relax",
             "alt_soundspeed",
             "acoustic_source",
-            "mpp_lim",
             "reactive_burn",
             "cont_damage",
             "bf_spatial_support",
@@ -2368,6 +2371,10 @@ class CaseValidator:
             for e in ["beg", "end"]:
                 bc = self.get(f"bc_{d}%{e}")
                 self.prohibit(bc is not None and bc not in [-1, -2, -3, -15, -16, -17], f"proj_method does not support bc_{d}%{e} = {bc}")
+        # The solve reads every face's code from bc_type, which boundary patches overwrite
+        for i in range(1, (self.get("num_bc_patches", 0) or 0) + 1):
+            bc = self.get(f"patch_bc({i})%type")
+            self.prohibit(bc is not None and bc not in [-2, -3, -15, -16, -17], f"proj_method does not support patch_bc({i})%type = {bc}")
 
     def check_igr_simulation(self):
         """Checks IGR constraints specific to simulation"""

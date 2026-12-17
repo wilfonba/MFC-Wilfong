@@ -1,4 +1,4 @@
-# Rayleigh-Bénard Convection (2D, all-Mach pressure projection)
+# Rayleigh-Benard Convection (2D, all-Mach pressure projection)
 
 Air between a hot lower plate and a cold upper plate, 5 cm apart and periodic over two plate gaps. The plates are no-slip
 isothermal walls (`bc_y%isothermal_in/out`); heat crosses the gap by Fourier conduction (`fluid_pp(1)%k_therm`), which under the
@@ -24,6 +24,14 @@ and the domain's energy change matches that difference.
 
 Verification: at Pr = 7 and Ra = 4e4 (`--Pr 7 --Ra 4e4 --ny 64 --tstop 300`) the rolls reach a steady Nu = 3.68 at both plates,
 on the steady primary branch of Waleffe, Boonkasame & Smith, Phys. Fluids 27, 051702 (2015), Fig. 1 (~3.7 at L/H = 2).
+
+`check_nusselt.py` reads the finished run and prints the Nusselt number at each plate (4.97 and 4.99 at the defaults) and the
+largest Mach number. It exits 1 if the plates differ by more than `--tol` (default 1 %), or, with `--nu-ref`, if either plate is
+farther than `--tol` from that value:
+
+    python3 examples/2D_rayleigh_benard_projection/check_nusselt.py examples/2D_rayleigh_benard_projection [--nu-ref 3.7]
+
+The script imports `mfc.viz` (`PYTHONPATH=toolchain` and the interpreter of `build/venv`).
 
 Limitations: the Boussinesq reference is approached only for dT << T0 (3% at the defaults); and the explicit conduction and
 viscosity set the time step, which scales as the square of the cell size.

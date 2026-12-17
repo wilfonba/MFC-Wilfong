@@ -677,7 +677,7 @@ See @ref equations "Equations" for the mathematical models these parameters cont
 | `t_save`                   | Real    | Time duration between data output |
 | `t_stop`                   | Real    | Simulation stop time |
 | `surface_tension`          | Logical | Activate surface tension |
-| `surface_tension_model`    | Integer | Surface tension model: [1] Capillary stress (default); [2] Balanced-force CSF (on the projection's faces with `proj_method`) |
+| `surface_tension_model`    | Integer | Surface tension model: [1] Capillary stress (default); [2] Balanced-force CSF (on faces in the pressure solve with `proj_method`) |
 | `curvature_cap`            | Real    | Largest interface curvature times the local cell width; the capillary force is capped above it (default: no cap) |
 | `viscous`                  | Logical | Activate viscosity |
 | `hypoelasticity`           | Logical | Activate hypoelasticity* |
@@ -691,7 +691,7 @@ See @ref equations "Equations" for the mathematical models these parameters cont
 | `igr_iter_solver`          | Integer | Solution method for IGR elliptic solve [1] Jacobi [2] Gauss-Seidel |
 | `num_igr_iters`            | Integer | Number of iterations for for the IGR elliptic solve (default 2) |
 | `num_igr_warm_start_iters` | Integer | Number of iterations for the IGR elliptic solve at the first time step (default 50) |
-| `proj_method` †            | Logical | All-Mach pressure projection (default F) |
+| `proj_method`\f$^\dagger\f$ | Logical | All-Mach pressure projection (default F) |
 | `proj_tol`                 | Real    | Projection solve tolerance, relative to the initial residual (default 1e-6) |
 | `proj_max_iters`           | Integer | Maximum iterations of the projection pressure solve (default 100) |
 | `proj_mg_omega`            | Real    | Multigrid coarse-grid correction scale for Poisson-like (low-Mach) levels, in (0, 2) (default 1.8) |
@@ -815,11 +815,11 @@ If this option is false, the velocity gradient is computed using a finite differ
 This option requires `weno_Re_flux` to be true because cell boundary values are only utilized when employing the scalar divergence method in the computation of velocity gradients.
 The validator rejects `weno_Re_flux = T` with `weno_avg = F`. Without the average, a cell's gradient is the difference of its own two reconstructed face values, `(vR(j) - vL(j))/dx`. With linear weights, this gradient is the fourth-order central difference, and the operator damps every mode but the checkerboard, as with the average. The nonlinear WENO weights of grid-scale noise break that behavior. In a viscous periodic box at rest, noise of 1e-6 grows to 1e-2 by t = 10 in 2D and 3D at any time step (#2435), while with `weno_avg = T` it decays. Because the same gradient also misses a jump between two cells, an impulsive start next to a wall gives zero wall shear at the first step (#2391).
 
-- `surface_tension` activates surface tension when set to ``'T'``. Requires `sigma` to be set and `num_fluids`. The color function in each patch should be assigned such that `patch_icpp(i)%%cf_val = 1` in patches where `patch_icpp(i)%%alpha = 1 - eps` and `patch_icpp(i)%%cf_val = 0` in patches where `patch_icpp(i)%%alpha = eps`. With `proj_method`, `surface_tension_model = 2` (`well_balanced`) applies a balanced-force CSF on faces instead of the capillary stress tensor (`conservative`, the default).
+- `surface_tension` activates surface tension when set to ``'T'``. Requires `sigma` to be set and `num_fluids`. The color function in each patch should be assigned such that `patch_icpp(i)%%cf_val = 1` in patches where `patch_icpp(i)%%alpha = 1 - eps` and `patch_icpp(i)%%cf_val = 0` in patches where `patch_icpp(i)%%alpha = eps`.
 
-- `surface_tension_model` selects how the capillary force enters. `1` (default) adds the capillary stress tensor of Schmidmayer et al. as a momentum flux and its work as an energy source. `2` is a balanced-force continuum surface force: the HLLC flux takes the pressure less the face capillary pressure \f$\sigma\kappa_f c\f$, with the interface curvature \f$\kappa = -\nabla\cdot(\nabla c/|\nabla c|)\f$, so a drop at its Laplace pressure stays at rest when its curvature is uniform. In 2D axisymmetric coordinates the curvature includes the azimuthal term \f$-n_r/r\f$ and the capillary stress axis and hoop terms are not used. It requires `model_eqns = 2`, HLLC and `wave_speeds = 1`, and does not yet support 3D cylindrical coordinates or AMR. 
+- `surface_tension_model` selects how the capillary force enters. `1` (default) adds the capillary stress tensor of Schmidmayer et al. as a momentum flux and its work as an energy source. `2` is a balanced-force continuum surface force: the HLLC flux takes the pressure less the face capillary pressure \f$\sigma\kappa_f c\f$, with the interface curvature \f$\kappa = -\nabla\cdot(\nabla c/|\nabla c|)\f$, so a drop at its Laplace pressure stays at rest when its curvature is uniform. In 2D axisymmetric coordinates the curvature includes the azimuthal term \f$-n_r/r\f$ and the capillary stress axis and hoop terms are not used. It requires `model_eqns = 2`, HLLC and `wave_speeds = 1`, and does not yet support 3D cylindrical coordinates or AMR. With `proj_method` the Riemann solver is not used: model `2` adds the capillary acceleration \f$\sigma\kappa\nabla c/\rho\f$ on cell faces, where the pressure gradient of the solve balances it, and the HLLC requirements above do not apply.
 
-- `curvature_cap` \f$C\f$ bounds the capillary pressure jump at \f$\sigma C/h\f$, \f$h\f$ the smallest width of the cell, for either model: a radius of curvature below \f$h/C\f$ (a fragment of a few cells) is not resolved by the curvature estimate, which then sets an unbounded capillary pressure. Model 2 caps \f$|\kappa|\f$ at \f$C/h\f$. Model 1 has no curvature of its own: it scales \f$\nabla c\f$ by \f$\min(1, C/(h|\kappa|))\f$ with the curvature \f$\kappa\f$ of model 2, which scales its stress (homogeneous of degree one in \f$\nabla c\f$) and so keeps it conservative. On an interface resolved by more than \f$1/C\f$ cells per radius the cap does not act. It does not support AMR or 3D cylindrical coordinates.
+- `curvature_cap` \f$C\f$ bounds the capillary pressure jump at \f$\sigma C/h\f$, \f$h\f$ the smallest width of the cell, for either model: a radius of curvature below \f$h/C\f$ (a fragment of a few cells) is not resolved by the curvature estimate, which then sets an unbounded capillary pressure. Model 2 caps \f$|\kappa|\f$ at \f$C/h\f$. Model 1 has no curvature of its own: it scales \f$\nabla c\f$ by \f$\min(1, C/(h|\kappa|))\f$ with the curvature \f$\kappa\f$ of model 2, which scales its stress (homogeneous of degree one in \f$\nabla c\f$) and so keeps it conservative. On an interface resolved by more than \f$1/C\f$ cells per radius the cap does not act. It does not support AMR, 3D cylindrical coordinates or model 2 with `proj_method`.
 
 - `viscous` activates viscosity when set to ``'T'``, which requires `Re(1)` and `Re(2)` to be set.
 
@@ -835,6 +835,7 @@ The validator rejects `weno_Re_flux = T` with `weno_avg = F`. Without the averag
 The pressure solve replaces the Riemann solver: `riemann_solver`, `wave_speeds` and `avg_state` are optional and ignored, and `low_Mach` is not allowed.
 It is not supported with `amr`.
 The `proj_mg_*` parameters set the multigrid preconditioner of the pressure solve; the defaults suit most cases, and [Projection method iterative solve tuning](#sec-projection-solve-tuning) explains how to choose them.
+A restart rebuilds the face velocity from the cell velocities, as it is not saved, so a restarted run agrees with an uninterrupted one to about 1e-4 in relative terms, not bit for bit. With `cfl_adap_dt` it takes its first step from the limits of the state it resumes, without the acoustic-limited step or ramp of a fresh start (see `proj_max_acfl`).
 
 - `proj_mg_omega` scales the coarse-grid correction on Poisson-like (low-Mach) levels; each level eases it toward 1 as compressibility dominates.
 It must lie in (0, 2) for the preconditioner to stay symmetric positive definite.
