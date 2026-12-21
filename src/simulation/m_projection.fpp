@@ -8,7 +8,7 @@
 !> @brief All-Mach pressure projection, Fuster and Popinet JCP (2018): advection by a persistent face velocity, then the face-based
 !! pressure equation p - rho*c^2*tau^2*div(rho_f^-1 grad p) = p_adv - rho*c^2*tau*div(u*_f), solved by m_multigrid. Every divergence
 !! is the finite-volume sum of A_f F_f over V_c, so a cylindrical grid enters through the radii of its faces and cells and, in 3D,
-!! the arc of its cells (f_arc); there the momentum also turns with the basis from one azimuthal face to the next
+!! the arc of its cells (arc_cc); there the momentum also turns with the basis from one azimuthal face to the next
 module m_projection
 
     use m_derived_types
@@ -20,17 +20,13 @@ module m_projection
     use m_body_forces
     use m_riemann_state
     use m_projection_helpers
-    use m_surface_tension, only: f_dw_diff, f_face_wt_y
+    use m_surface_tension, only: f_dw_diff
     use m_multigrid
     use m_multigrid_levels, only: mg_lev, f_seam_rank
     use m_nvtx
     use m_constants
 
     implicit none
-
-    ! Metric of a face flux difference in direction d: the radii of the low and high faces and the extent of the cell, MET[d]
-    #:set MET = {1: ('', '', 'dx(j)'), 2: ('f_face_radius(k - 1)*', 'f_face_radius(k)*', 'f_cell_radius(k)*dy(k)'), &
-        & 3: ('', '', 'f_cell_radius(k)*f_arc(l)')}
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
         & s_projection_apply, s_projection_dt_begin, s_finalize_projection_module
@@ -118,6 +114,7 @@ contains
         #:endfor
         $:GPU_UPDATE(device='[has_pres_out, pres_out, seam_lo, seam_hi, proj_woods_modulus]')
         call s_initialize_multigrid_module()
+        call s_initialize_proj_metrics()
 
         @:ALLOCATE(bc_face_x(0:n, 0:p, 1:2), bc_face_y(0:merge(m, 0, n > 0), 0:p, 1:2), bc_face_z(0:merge(m, 0, p > 0), &
                    & 0:merge(n, 0, p > 0), 1:2))
@@ -226,9 +223,8 @@ contains
                             u_face(j, k, l, ${NORM_DIR}$) = 0.5_wp*(real(q_prim_vf(mom_idx)%sf(j, k, l), &
                                    & wp) + real(q_prim_vf(mom_idx)%sf(${SF(' + 1')}$), wp))
                             #:if NORM_DIR == 2
-                                if (grid_geometry == 2) u_face(j, k, l, &
-                                    & 2) = (1._wp - f_face_wt_y(k))*real(q_prim_vf(mom_idx)%sf(j, k, l), &
-                                    & wp) + f_face_wt_y(k)*real(q_prim_vf(mom_idx)%sf(j, k + 1, l), wp)
+                                if (grid_geometry == 2) u_face(j, k, l, 2) = (1._wp - wt_fy(k))*real(q_prim_vf(mom_idx)%sf(j, k, &
+                                    & l), wp) + wt_fy(k)*real(q_prim_vf(mom_idx)%sf(j, k + 1, l), wp)
                             #:endif
                             #:if NORM_DIR == 3
                                 if (grid_geometry == 3) u_face(j, k, l, 3) = f_ring_face_vel(j, k, l, &
@@ -353,7 +349,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
         type(scalar_field), dimension(sys_size), intent(inout) :: rhs_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
-        real(wp) :: u_f, alpha_up, alpha_rho_up, mass_flux
+        real(wp) :: u_f, alpha_up, alpha_rho_up, mass_flux, r_lo, r_hi, wid
         logical :: upwind_l
         integer :: i, j, k, l
 
@@ -395,7 +391,6 @@ contains
                  (3, 'z', 'l', 'j, k, {STENCIL_IDX}')]
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
-            #:set RLO, RHI, WID = MET[NORM_DIR]
             if (id == ${NORM_DIR}$) then
                 ! Face fluxes. Left state of a face is the right edge of the cell before it, right state the left edge of the next
                 $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, u_f, alpha_up, alpha_rho_up, mass_flux, upwind_l]')
@@ -449,21 +444,28 @@ contains
                 end do
                 $:END_GPU_PARALLEL_LOOP()
 
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, r_lo, r_hi, wid]')
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
+                            ! Radial metric of the low and high faces, and the extent of the cell
+                            #:if NORM_DIR == 1
+                                r_lo = 1._wp; r_hi = 1._wp; wid = dx(j)
+                            #:elif NORM_DIR == 2
+                                r_lo = rad_fc(k - 1); r_hi = rad_fc(k); wid = rad_cc(k)*dy(k)
+                            #:else
+                                r_lo = 1._wp; r_hi = 1._wp; wid = rad_cc(k)*arc_cc(l)
+                            #:endif
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, sys_size
                                 ! Energy is rebuilt from the solved pressure, not transported
                                 if (i /= eqn_idx%E .and. .not. (model_eqns == model_eqns_6eq .and. i >= eqn_idx%int_en%beg &
                                     & .and. i <= eqn_idx%int_en%end)) then
-                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((${RLO}$flux_rs_vf(${SF(' - 1')}$, &
-                                           & i) - ${RHI}$flux_rs_vf(j, k, l, i))/(${WID}$), stp)
+                                    rhs_vf(i)%sf(j, k, l) = rhs_vf(i)%sf(j, k, l) + real((r_lo*flux_rs_vf(${SF(' - 1')}$, &
+                                           & i) - r_hi*flux_rs_vf(j, k, l, i))/wid, stp)
                                 end if
                             end do
-                            p_rate(j, k, l) = p_rate(j, k, l) + (${RLO}$face_flux(${SF(' - 1')}$) - ${RHI}$face_flux(j, k, &
-                                   & l))/(${WID}$)
+                            p_rate(j, k, l) = p_rate(j, k, l) + (r_lo*face_flux(${SF(' - 1')}$) - r_hi*face_flux(j, k, l))/wid
                         end do
                     end do
                 end do
@@ -487,7 +489,7 @@ contains
         do l = 0, p
             do k = 0, n
                 do j = 0, m
-                    shrink = (cos(0.5_wp*dz(l)) - 1._wp)/(y_cc(k)*f_arc(l))
+                    shrink = (cos(0.5_wp*dz(l)) - 1._wp)/(y_cc(k)*arc_cc(l))
                     dif_r = flux_rs_vf(j, k, l - 1, mom_r) - flux_rs_vf(j, k, l, mom_r)
                     dif_t = flux_rs_vf(j, k, l - 1, mom_t) - flux_rs_vf(j, k, l, mom_t)
                     sum_r = flux_rs_vf(j, k, l - 1, mom_r) + flux_rs_vf(j, k, l, mom_r)
@@ -563,7 +565,7 @@ contains
 
         integer, intent(in)                                 :: id
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
-        real(wp)                                            :: rho, gamma, pi_inf, qv
+        real(wp)                                            :: rho, gamma, pi_inf, qv, r_lo, r_hi, wid
 
         #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(3) :: alpha_rho, alpha
@@ -578,18 +580,24 @@ contains
                  (3, 'z', 'l', 'j, k, {STENCIL_IDX}')]
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
-            #:set RLO, RHI, WID = MET[NORM_DIR]
-            ! The conduction flux is a two-point gradient
-            #:set GLO, GHI = ('f_axis_grad_scale(k - 1)*', 'f_axis_grad_scale(k)*') if NORM_DIR == 2 else ('', '')
             if (id == ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, rho, gamma, pi_inf, qv, alpha_rho, alpha]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, rho, gamma, pi_inf, qv, alpha_rho, alpha, r_lo, r_hi, wid]')
                 do l = 0, p
                     do k = 0, n
                         do j = 0, m
+                            ! Radial metric of the low and high faces, and the extent of the cell
+                            #:if NORM_DIR == 1
+                                r_lo = 1._wp; r_hi = 1._wp; wid = dx(j)
+                            #:elif NORM_DIR == 2
+                                ! The conduction flux is a two-point gradient (gscale_y)
+                                r_lo = rad_fc(k - 1)*gscale_y(k - 1); r_hi = rad_fc(k)*gscale_y(k); wid = rad_cc(k)*dy(k)
+                            #:else
+                                r_lo = 1._wp; r_hi = 1._wp; wid = rad_cc(k)*arc_cc(l)
+                            #:endif
                             call s_compute_species_fraction(q_prim_vf, j, k, l, alpha_rho, alpha)
                             call s_compute_mixture_coefficients(alpha_rho, alpha, rho, gamma, pi_inf, qv)
-                            p_rate(j, k, l) = p_rate(j, k, l) + (${RLO}$${GLO}$flux_src_rs_vf(${SF(' - 1')}$, &
-                                   & eqn_idx%E) - ${RHI}$${GHI}$flux_src_rs_vf(j, k, l, eqn_idx%E))/(${WID}$*gamma)
+                            p_rate(j, k, l) = p_rate(j, k, l) + (r_lo*flux_src_rs_vf(${SF(' - 1')}$, &
+                                   & eqn_idx%E) - r_hi*flux_src_rs_vf(j, k, l, eqn_idx%E))/(wid*gamma)
                         end do
                     end do
                 end do
@@ -608,9 +616,8 @@ contains
         real(wp)            :: div_u
 
         div_u = (u_face(j, k, l, 1) - u_face(j - 1, k, l, 1))/dx(j)
-        if (num_dims > 1) div_u = div_u + (f_face_radius(k)*u_face(j, k, l, 2) - f_face_radius(k - 1)*u_face(j, k - 1, l, &
-            & 2))/(f_cell_radius(k)*dy(k))
-        if (num_dims > 2) div_u = div_u + (u_face(j, k, l, 3) - u_face(j, k, l - 1, 3))/(f_cell_radius(k)*f_arc(l))
+        if (num_dims > 1) div_u = div_u + (rad_fc(k)*u_face(j, k, l, 2) - rad_fc(k - 1)*u_face(j, k - 1, l, 2))/(rad_cc(k)*dy(k))
+        if (num_dims > 2) div_u = div_u + (u_face(j, k, l, 3) - u_face(j, k, l - 1, 3))/(rad_cc(k)*arc_cc(l))
 
     end function f_div_u_face
 
@@ -700,7 +707,7 @@ contains
                                    & wp)/(y_cc(k + 1) - y_cc(k - 1))
                     end if
                     if (num_dims > 2) grad_alpha(j, k, l, 3) = real(q_cons_vf(adv_idx)%sf(j, k, l + 1) - q_cons_vf(adv_idx)%sf(j, &
-                        & k, l - 1), wp)/((z_cc(l + 1) - z_cc(l - 1))*f_cell_radius(k))
+                        & k, l - 1), wp)/((z_cc(l + 1) - z_cc(l - 1))*rad_cc(k))
                     grad_alpha(j, k, l, 0) = sqrt(grad_alpha(j, k, l, 1)**2 + grad_alpha(j, k, l, 2)**2 + grad_alpha(j, k, l, 3)**2)
                 end do
             end do
@@ -725,7 +732,7 @@ contains
                                                & l))/(y_cc(k + 1) - y_cc(k - 1))
                         end if
                         if (num_dims > 2) curv_c = curv_c - (f_interface_normal(3, j, k, l + 1) - f_interface_normal(3, j, k, &
-                            & l - 1))/((z_cc(l + 1) - z_cc(l - 1))*f_cell_radius(k))
+                            & l - 1))/((z_cc(l + 1) - z_cc(l - 1))*rad_cc(k))
                         curv(j, k, l, 1) = curv_c
                         curv(j, k, l, 2) = grad_alpha(j, k, l, 0)
                     end if
@@ -785,7 +792,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         real(wp), intent(in)                                :: tau
         real(wp), dimension(3), intent(in)                  :: accel
-        real(wp)                                            :: dvel_bf
+        real(wp)                                            :: dvel_bf, dist
         integer                                             :: i, j, k, l, mom_idx, bc_code
 
         ! Keep the face velocity this stage was transported with, for s_mass_lag
@@ -834,10 +841,15 @@ contains
             if (num_dims >= ${NORM_DIR}$) then
                 mom_idx = eqn_idx%mom%beg + ${NORM_DIR - 1}$
                 dvel_bf = tau*accel(${NORM_DIR}$)
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, bc_code]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, bc_code, dist]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
+                            ! Distance to the next cell center
+                            dist = dist_${XYZ}$(${SV}$)
+                            #:if NORM_DIR == 3
+                                dist = rad_cc(k)*dist
+                            #:endif
                             bc_code = f_face_bc(${NORM_DIR}$, j, k, l)
                             if (f_wall_face(bc_code)) then
                                 u_face(j, k, l, ${NORM_DIR}$) = 0._wp
@@ -845,10 +857,9 @@ contains
                                 u_face(j, k, l, ${NORM_DIR}$) = 0.5_wp*(real(q_cons_vf(mom_idx)%sf(j, k, l), wp)/rhostar(j, k, &
                                        & l) + real(q_cons_vf(mom_idx)%sf(${SF(' + 1')}$), wp)/rhostar(${SF(' + 1')}$)) + dvel_bf
                                 #:if NORM_DIR == 2
-                                    if (grid_geometry == 2) u_face(j, k, l, &
-                                        & 2) = (1._wp - f_face_wt_y(k))*real(q_cons_vf(mom_idx)%sf(j, k, l), wp)/rhostar(j, k, &
-                                        & l) + f_face_wt_y(k)*real(q_cons_vf(mom_idx)%sf(j, k + 1, l), wp)/rhostar(j, k + 1, &
-                                        & l) + dvel_bf
+                                    if (grid_geometry == 2) u_face(j, k, l, 2) = (1._wp - wt_fy(k))*real(q_cons_vf(mom_idx)%sf(j, &
+                                        & k, l), wp)/rhostar(j, k, l) + wt_fy(k)*real(q_cons_vf(mom_idx)%sf(j, k + 1, l), &
+                                        & wp)/rhostar(j, k + 1, l) + dvel_bf
                                 #:endif
                                 #:if NORM_DIR == 3
                                     if (grid_geometry == 3) u_face(j, k, l, 3) = f_ring_face_vel(j, k, l, &
@@ -858,8 +869,7 @@ contains
                                         & real(q_cons_vf(mom_idx)%sf(j, k, l + 1), wp)/rhostar(j, k, l + 1)) + dvel_bf
                                 #:endif
                                 if (well_balanced_st) u_face(j, k, l, ${NORM_DIR}$) = u_face(j, k, l, &
-                                    & ${NORM_DIR}$) + tau*f_face_capillary(j, k, l, ${SF(' + 1')}$, f_face_dist(${NORM_DIR}$, j, &
-                                    & k, l), q_cons_vf)
+                                    & ${NORM_DIR}$) + tau*f_face_capillary(j, k, l, ${SF(' + 1')}$, dist, q_cons_vf)
                             end if
                         end do
                     end do
@@ -903,8 +913,8 @@ contains
                     end if
                     div_u = f_div_u_face(j, k, l)
                     vol = dx(j)
-                    if (num_dims > 1) vol = vol*dy(k)*f_cell_radius(k)
-                    if (num_dims > 2) vol = vol*f_arc(l)
+                    if (num_dims > 1) vol = vol*dy(k)*rad_cc(k)
+                    if (num_dims > 2) vol = vol*arc_cc(l)
                     mg_lev(1)%diag(j, k, l) = vol/(rho_c2*tau*tau)
                     p_sys_rhs(j, k, l) = mg_lev(1)%diag(j, k, l)*((rkc(1)*p_stage(j, k, l) + rkc(2)*p_step0(j, k, &
                               & l) + rkc(3)*dt*p_rate(j, k, l))/rkc(4) - rho_c2*tau*div_u)
@@ -922,7 +932,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: tau
         real(wp), dimension(3), intent(in)                     :: accel
-        real(wp)                                               :: dvel_bf, dvel_p, turn
+        real(wp)                                               :: dvel_bf, dvel_p, turn, dist
         integer                                                :: j, k, l, mom_idx, bc_code
 
         ! Face correction with the operator's own conductance (area 1), so div(u_face) matches the solved pressure exactly. Cells
@@ -938,16 +948,21 @@ contains
             if (num_dims >= ${NORM_DIR}$) then
                 mom_idx = eqn_idx%mom%beg + ${NORM_DIR - 1}$
                 dvel_bf = tau*accel(${NORM_DIR}$)
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, dvel_p, bc_code]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, dvel_p, bc_code, dist]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
-                            dvel_p = f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), f_face_dist(${NORM_DIR}$, j, k, l), &
-                                                   & real(p_solved(j, k, l), wp), real(p_solved(${SF(' + 1')}$), wp), tau)
+                            ! Distance to the next cell center
+                            dist = dist_${XYZ}$(${SV}$)
+                            #:if NORM_DIR == 3
+                                dist = rad_cc(k)*dist
+                            #:endif
+                            dvel_p = f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), dist, real(p_solved(j, k, l), wp), &
+                                                   & real(p_solved(${SF(' + 1')}$), wp), tau)
                             u_face(j, k, l, ${NORM_DIR}$) = u_face(j, k, l, ${NORM_DIR}$) - dvel_p
                             face_flux(j, k, l) = dvel_bf - dvel_p
                             if (well_balanced_st) face_flux(j, k, l) = face_flux(j, k, l) + tau*f_face_capillary(j, k, l, &
-                                & ${SF(' + 1')}$, f_face_dist(${NORM_DIR}$, j, k, l), q_cons_vf)
+                                & ${SF(' + 1')}$, dist, q_cons_vf)
                             bc_code = f_face_bc(${NORM_DIR}$, j, k, l)
                             if (f_wall_face(bc_code)) u_face(j, k, l, ${NORM_DIR}$) = 0._wp
                             if (f_wall_face(bc_code) .or. bc_code == BC_DIRICHLET) face_flux(j, k, l) = 0._wp
@@ -1042,7 +1057,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: tau
         logical, intent(in)                                    :: mom
-        real(wp)                                               :: lag_div_q, lag_div_u, du_face, u_f, q_nbr
+        real(wp)                                               :: lag_div_q, lag_div_u, du_face, u_f, q_nbr, r_lo, r_hi, wid, dist
         integer                                                :: lag_var, q_idx, j, k, l, n_alpha, var_beg, var_end
 
         ! A lone fluid's alpha is 1, which the difference leaves unchanged
@@ -1058,7 +1073,7 @@ contains
             else
                 q_idx = eqn_idx%mom%beg + lag_var - num_fluids - n_alpha - 1
             end if
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f, q_nbr]')
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, lag_div_q, lag_div_u, du_face, u_f, q_nbr, r_lo, r_hi, wid, dist]')
             do l = 0, p
                 do k = 0, n
                     do j = 0, m
@@ -1070,34 +1085,55 @@ contains
                                  (3, 'z', 'l', 'j, k, {STENCIL_IDX}', 'j, k', 'p')]
                             #:set SV = STENCIL_VAR
                             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
-                            #:set RLO, RHI, WID = MET[NORM_DIR]
-                            ! The neighbor's value; across an azimuthal face its momentum is turned to this cell's basis
-                            #:set NBR = lambda offs, dl: 'f_ring_value(q_cons_vf, q_idx, j, k, l, {})'.format(dl) if NORM_DIR == 3 &
-                                & else 'real(q_cons_vf(q_idx)%sf({}), wp)'.format(SF(offs))
                             if (num_dims >= ${NORM_DIR}$) then
+                                ! Radial metric of the low and high faces, and the extent of the cell
+                                #:if NORM_DIR == 1
+                                    r_lo = 1._wp; r_hi = 1._wp; wid = dx(j)
+                                #:elif NORM_DIR == 2
+                                    r_lo = rad_fc(k - 1); r_hi = rad_fc(k); wid = rad_cc(k)*dy(k)
+                                #:else
+                                    r_lo = 1._wp; r_hi = 1._wp; wid = rad_cc(k)*arc_cc(l)
+                                #:endif
+                                ! Distance to the next cell center
+                                dist = dist_${XYZ}$(${SV}$)
+                                #:if NORM_DIR == 3
+                                    dist = rad_cc(k)*dist
+                                #:endif
                                 ! High face: between this cell and the next
                                 u_f = u_face(j, k, l, ${NORM_DIR}$)
                                 ! The correction
-                                if (mom) u_f = u_f - f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), &
-                                    & f_face_dist(${NORM_DIR}$, j, k, l), real(p_solved(j, k, l), wp), &
-                                    & real(p_solved(${SF(' + 1')}$), wp), tau)
+                                if (mom) u_f = u_f - f_face_dvel_p(rhostar(j, k, l), rhostar(${SF(' + 1')}$), dist, &
+                                    & real(p_solved(j, k, l), wp), real(p_solved(${SF(' + 1')}$), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) u_f = 0._wp
-                                du_face = ${RHI}$(u_f - u0_face(j, k, l, ${NORM_DIR}$))
-                                q_nbr = ${NBR(' + 1', 1)}$
+                                du_face = r_hi*(u_f - u0_face(j, k, l, ${NORM_DIR}$))
+                                ! The neighbor's value; across an azimuthal face its momentum is turned to this cell's basis
+                                #:if NORM_DIR == 3
+                                    q_nbr = f_ring_value(q_cons_vf, q_idx, j, k, l, 1)
+                                #:else
+                                    q_nbr = real(q_cons_vf(q_idx)%sf(${SF(' + 1')}$), wp)
+                                #:endif
                                 lag_div_q = lag_div_q + du_face*merge(real(q_cons_vf(q_idx)%sf(j, k, l), wp), q_nbr, &
-                                                                      & u_f >= 0._wp)/(${WID}$)
-                                lag_div_u = lag_div_u + du_face/(${WID}$)
+                                                                      & u_f >= 0._wp)/wid
+                                lag_div_u = lag_div_u + du_face/wid
                                 ! Low face: between the previous cell and this one
+                                dist = dist_${XYZ}$(${SV}$ - 1)
+                                #:if NORM_DIR == 3
+                                    dist = rad_cc(k)*dist
+                                #:endif
                                 u_f = u_face(${SF(' - 1')}$, ${NORM_DIR}$)
-                                if (mom) u_f = u_f - f_face_dvel_p(rhostar(${SF(' - 1')}$), rhostar(j, k, l), &
-                                    & f_face_dist(${NORM_DIR}$, ${SF(' - 1')}$), real(p_solved(${SF(' - 1')}$), wp), &
-                                    & real(p_solved(j, k, l), wp), tau)
+                                if (mom) u_f = u_f - f_face_dvel_p(rhostar(${SF(' - 1')}$), rhostar(j, k, l), dist, &
+                                    & real(p_solved(${SF(' - 1')}$), wp), real(p_solved(j, k, l), wp), tau)
                                 if (f_wall_face(f_face_bc(${NORM_DIR}$, ${SF(' - 1')}$))) u_f = 0._wp
-                                du_face = ${RLO}$(u_f - u0_face(${SF(' - 1')}$, ${NORM_DIR}$))
-                                q_nbr = ${NBR(' - 1', -1)}$
+                                du_face = r_lo*(u_f - u0_face(${SF(' - 1')}$, ${NORM_DIR}$))
+                                ! The neighbor's value; across an azimuthal face its momentum is turned to this cell's basis
+                                #:if NORM_DIR == 3
+                                    q_nbr = f_ring_value(q_cons_vf, q_idx, j, k, l, -1)
+                                #:else
+                                    q_nbr = real(q_cons_vf(q_idx)%sf(${SF(' - 1')}$), wp)
+                                #:endif
                                 lag_div_q = lag_div_q - du_face*merge(q_nbr, real(q_cons_vf(q_idx)%sf(j, k, l), wp), &
-                                                                      & u_f >= 0._wp)/(${WID}$)
-                                lag_div_u = lag_div_u - du_face/(${WID}$)
+                                                                      & u_f >= 0._wp)/wid
+                                lag_div_u = lag_div_u - du_face/wid
                             end if
                         #:endfor
                         if (lag_var > num_fluids .and. lag_var <= num_fluids + n_alpha) lag_div_q = lag_div_q &
@@ -1151,7 +1187,7 @@ contains
     subroutine s_projection_conductances()
 
         integer  :: j, k, l
-        real(wp) :: area
+        real(wp) :: area, dist
         logical  :: coupled
 
         #:for NORM_DIR, XYZ, STENCIL_VAR, COORDS, BC_COORDS, LAST in &
@@ -1161,7 +1197,7 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (num_dims >= ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, area, coupled]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, area, coupled, dist]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1175,16 +1211,21 @@ contains
                             if (coupled) then
                                 #:if NORM_DIR == 1
                                     area = 1._wp
-                                    if (num_dims > 1) area = dy(k)*f_cell_radius(k)
-                                    if (num_dims > 2) area = area*f_arc(l)
+                                    if (num_dims > 1) area = dy(k)*rad_cc(k)
+                                    if (num_dims > 2) area = area*arc_cc(l)
                                 #:elif NORM_DIR == 2
-                                    area = dx(j)*f_face_radius(k)
-                                    if (num_dims > 2) area = area*f_arc(l)
+                                    area = dx(j)*rad_fc(k)
+                                    if (num_dims > 2) area = area*arc_cc(l)
                                 #:else
                                     area = dx(j)*dy(k)
                                 #:endif
+                                ! Distance to the next cell center
+                                dist = dist_${XYZ}$(${SV}$)
+                                #:if NORM_DIR == 3
+                                    dist = rad_cc(k)*dist
+                                #:endif
                                 mg_lev(1)%cond_${XYZ}$(${SF(' + 1')}$) = f_cond(rhostar(j, k, l), rhostar(${SF(' + 1')}$), area, &
-                                       & f_face_dist(${NORM_DIR}$, j, k, l))
+                                       & dist)
                             end if
                         end do
                     end do
@@ -1287,6 +1328,7 @@ contains
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_sys_rhs, p_guess)
         @:DEALLOCATE(p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z, ring_vel)
         call s_finalize_multigrid_module()
+        call s_finalize_proj_metrics()
 
     end subroutine s_finalize_projection_module
 

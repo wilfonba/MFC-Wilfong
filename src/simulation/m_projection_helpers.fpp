@@ -5,7 +5,7 @@
 #:include 'case.fpp'
 #:include 'macros.fpp'
 
-!> @brief Stateless helpers of the pressure projection (m_projection): loop bounds and the face formulas its kernels share
+!> @brief Helpers of the pressure projection (m_projection): loop bounds, the face formulas its kernels share and its grid metrics
 module m_projection_helpers
 
     use m_derived_types
@@ -13,10 +13,70 @@ module m_projection_helpers
 
     implicit none
 
-    private; public :: s_proj_set_bounds, f_wall_face, f_cell_radius, f_face_radius, f_arc, f_face_dist, f_axis_grad_scale, &
-        & f_azim_face_vel, f_cond, f_face_dvel_p, f_capillary_accel, f_normal
+    ! Grid metrics, read as arrays: as device functions of a cell index, NVHPC 26.3 evaluates them at index 0 in every cell.
+    ! rad_cc, rad_fc: radial metric of a cell volume and of a radial face area, the radius on a cylindrical grid and one otherwise.
+    ! arc_cc: extent of a cell in z, but on a 3D cylindrical grid the chord of its arc over the radius, 2 sin(dz/2): the faces carry
+    ! point values, and with the chord a uniform flow has no divergence (as m_rhs's azimuthal sweep).
+    ! wt_fy: weight of cell k + 1 in a value interpolated to the radial face above row k. gscale_y: scale of a two-point gradient
+    ! across that face. Both differ from 1/2 and 1 at the first face of a 2D axisymmetric grid alone, whose half-width axis cell
+    ! puts it a third of the way from y_cc(0) to y_cc(1); fields are even in r, so the gradient midway reaches the face scaled by
+    ! the ratio of the radii.
+    ! dist_x, dist_y, dist_z: distance from a cell center to the next, as a two-point gradient needs it (dist_y holds gscale_y,
+    ! dist_z is per unit rad_cc)
+    real(wp), allocatable, dimension(:) :: rad_cc, rad_fc, arc_cc, wt_fy, gscale_y, dist_x, dist_y, dist_z
+    $:GPU_DECLARE(create='[rad_cc, rad_fc, arc_cc, wt_fy, gscale_y, dist_x, dist_y, dist_z]')
+
+    private; public :: s_proj_set_bounds, f_wall_face, f_azim_face_vel, f_cond, f_face_dvel_p, f_capillary_accel, f_normal, &
+        & s_initialize_proj_metrics, s_finalize_proj_metrics, rad_cc, rad_fc, arc_cc, wt_fy, gscale_y, dist_x, dist_y, dist_z
 
 contains
+
+    !> Fill the grid metrics over the buffered cells
+    impure subroutine s_initialize_proj_metrics()
+
+        integer :: i
+
+        @:ALLOCATE(dist_x(idwbuff(1)%beg:idwbuff(1)%end), dist_y(idwbuff(2)%beg:idwbuff(2)%end), &
+                   & dist_z(idwbuff(3)%beg:idwbuff(3)%end))
+        @:ALLOCATE(rad_cc(idwbuff(2)%beg:idwbuff(2)%end), rad_fc(idwbuff(2)%beg - 1:idwbuff(2)%end))
+        @:ALLOCATE(wt_fy(idwbuff(2)%beg:idwbuff(2)%end), gscale_y(idwbuff(2)%beg - 1:idwbuff(2)%end))
+        @:ALLOCATE(arc_cc(idwbuff(3)%beg:idwbuff(3)%end))
+
+        rad_cc = 1._wp; rad_fc = 1._wp; arc_cc = 1._wp; wt_fy = 0.5_wp; gscale_y = 1._wp
+        dist_x = 1._wp; dist_y = 1._wp; dist_z = 1._wp
+
+        if (cyl_coord) then
+            rad_cc = y_cc(idwbuff(2)%beg:idwbuff(2)%end)
+            rad_fc = y_cb(idwbuff(2)%beg - 1:idwbuff(2)%end)
+        end if
+        if (p > 0) then
+            arc_cc = dz(idwbuff(3)%beg:idwbuff(3)%end)
+            if (grid_geometry == 3) arc_cc = 2._wp*sin(0.5_wp*arc_cc)
+        end if
+        if (grid_geometry == 2) then
+            do i = idwbuff(2)%beg, idwbuff(2)%end - 1
+                wt_fy(i) = (y_cb(i) - y_cc(i))/(y_cc(i + 1) - y_cc(i))
+                if (y_cb(i - 1) <= 0._wp .and. y_cb(i) > 0._wp) gscale_y(i) = 2._wp*y_cb(i)/(y_cc(i) + y_cc(i + 1))
+            end do
+        end if
+        do i = idwbuff(1)%beg, idwbuff(1)%end - 1
+            dist_x(i) = 0.5_wp*(dx(i) + dx(i + 1))
+        end do
+        do i = idwbuff(2)%beg, idwbuff(2)%end - 1
+            dist_y(i) = 0.5_wp*(dy(i) + dy(i + 1))/gscale_y(i)
+        end do
+        do i = idwbuff(3)%beg, idwbuff(3)%end - 1
+            dist_z(i) = 0.5_wp*(arc_cc(i) + arc_cc(i + 1))
+        end do
+        $:GPU_UPDATE(device='[rad_cc, rad_fc, arc_cc, wt_fy, gscale_y, dist_x, dist_y, dist_z]')
+
+    end subroutine s_initialize_proj_metrics
+
+    impure subroutine s_finalize_proj_metrics()
+
+        @:DEALLOCATE(rad_cc, rad_fc, arc_cc, wt_fy, gscale_y, dist_x, dist_y, dist_z)
+
+    end subroutine s_finalize_proj_metrics
 
     !> Loop bounds over the cells (0 to m, n, p), but from lo to hi along direction d
     pure subroutine s_proj_set_bounds(d, lo, hi, bounds)
@@ -44,84 +104,6 @@ contains
         is_wall = code == BC_REFLECTIVE .or. code == BC_SLIP_WALL .or. code == BC_NO_SLIP_WALL
 
     end function f_wall_face
-
-    !> Radial metric of the volume of the cells of row k and of the area of their axial faces: their radius on a cylindrical grid
-    pure function f_cell_radius(k) result(r)
-
-        $:GPU_ROUTINE(function_name='f_cell_radius', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in) :: k
-        real(wp)            :: r
-
-        r = 1._wp
-        if (cyl_coord) r = y_cc(k)
-
-    end function f_cell_radius
-
-    !> Radial metric of the area of the radial face between rows k and k + 1: its radius, zero on the axis
-    pure function f_face_radius(k) result(r)
-
-        $:GPU_ROUTINE(function_name='f_face_radius', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in) :: k
-        real(wp)            :: r
-
-        r = 1._wp
-        if (cyl_coord) r = y_cb(k)
-
-    end function f_face_radius
-
-    !> Extent of the cells of plane l in z: dz, but on a 3D cylindrical grid the chord of their arc over the radius, 2 sin(dz/2).
-    !! The faces carry point values, and with the chord a uniform flow has no divergence (as m_rhs's azimuthal sweep)
-    pure function f_arc(l) result(arc)
-
-        $:GPU_ROUTINE(function_name='f_arc', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in) :: l
-        real(wp)            :: arc
-
-        arc = dz(l)
-        if (grid_geometry == 3) arc = 2._wp*sin(0.5_wp*dz(l))
-
-    end function f_arc
-
-    !> The first radial face of a 2D axisymmetric grid is not midway between its cells, because the axis cell has half the width of
-    !! the rest. A two-point difference across that face is the gradient midway between the two centers; every field is even in r,
-    !! so its gradient is odd and reaches the face scaled by the ratio of the two radii. One for every other face
-    pure function f_axis_grad_scale(k) result(scale)
-
-        $:GPU_ROUTINE(function_name='f_axis_grad_scale', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in) :: k
-        real(wp)            :: scale
-
-        scale = 1._wp
-        if (grid_geometry == 2) then
-            if (y_cb(k - 1) <= 0._wp .and. y_cb(k) > 0._wp) scale = 2._wp*y_cb(k)/(y_cc(k) + y_cc(k + 1))
-        end if
-
-    end function f_axis_grad_scale
-
-    !> Distance from the center of cell (j, k, l) to that of the next cell in direction dir, as its two-point gradient needs it
-    !! (f_axis_grad_scale)
-    pure function f_face_dist(dir, j, k, l) result(dist)
-
-        $:GPU_ROUTINE(function_name='f_face_dist', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in) :: dir, j, k, l
-        real(wp)            :: dist
-
-        select case (dir)
-        case (1)
-            dist = 0.5_wp*(dx(j) + dx(j + 1))
-        case (2)
-            dist = 0.5_wp*(dy(k) + dy(k + 1))/f_axis_grad_scale(k)
-        case default
-            dist = 0.5_wp*(dz(l) + dz(l + 1))
-            if (grid_geometry == 3) dist = y_cc(k)*0.5_wp*(f_arc(l) + f_arc(l + 1))
-        end select
-
-    end function f_face_dist
 
     !> Azimuthal velocity on the face between two cells of a ring from their (u_r, u_theta), each turned to the face's basis by its
     !! half angle: exact for a uniform flow, whose components vary around the ring
